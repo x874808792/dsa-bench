@@ -1,0 +1,3 @@
+httpx>=0.27
+fastapi>=0.100,<0.124
+uvicorn

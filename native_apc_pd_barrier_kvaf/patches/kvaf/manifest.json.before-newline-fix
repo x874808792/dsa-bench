@@ -1,0 +1,52 @@
+{
+  "vllm_ascend/platform.py": {
+    "before": "e4fc5ccea72dba4eebf1b38c098d2d52a526dc8599d7dbac6df2c52c8aba60aa",
+    "after": "8d36da7a2f06f79241334a80eda8ba90f597ffaba4eb50129f4b3157492bc52e",
+    "file": "platform.py"
+  },
+  "vllm_ascend/distributed/kv_transfer/kvaf/pd/connector.py": {
+    "before": "8752d2083f80cd0c292cd66d322d286f892f111b259ff0a0e116f09d5515620e",
+    "after": "d437b4642eae165665c14718da312343af1a977c7e8af58f4e2fd32f9612c484",
+    "file": "connector.py"
+  },
+  "vllm_ascend/distributed/kv_transfer/kvaf/pd/receiver.py": {
+    "before": "c1d3026707ba4f48d7fafde38c9076a2233de640c66a763d0ba691ee80e22d38",
+    "after": "c1d3026707ba4f48d7fafde38c9076a2233de640c66a763d0ba691ee80e22d38",
+    "file": null
+  },
+  "vllm_ascend/distributed/kv_transfer/kvaf/pd/sender.py": {
+    "before": "baa257c6e73eb0e04cba7837f3883197ae25eabdb71e58bafa467cccc7e0af1c",
+    "after": "baa257c6e73eb0e04cba7837f3883197ae25eabdb71e58bafa467cccc7e0af1c",
+    "file": null
+  },
+  "vllm_ascend/distributed/kv_transfer/kvaf/pd/transfer.py": {
+    "before": "ec10bce06eef65ad21fdac0ad435f91742605d882f7d134c38483d396b45e723",
+    "after": "ec10bce06eef65ad21fdac0ad435f91742605d882f7d134c38483d396b45e723",
+    "file": null
+  },
+  "vllm_ascend/distributed/kv_transfer/kvaf/pd/runtime.py": {
+    "before": "024fa575d5b3d001814dcafe3c2018a4019cc5d7f19d0e5aa11d64987f27bc84",
+    "after": "024fa575d5b3d001814dcafe3c2018a4019cc5d7f19d0e5aa11d64987f27bc84",
+    "file": null
+  },
+  "vllm_ascend/distributed/kv_transfer/kvaf/pd/backend.py": {
+    "before": "0311f38aa954798a29aa86a4133bca68fde8410d180c454bb0539d6e5800f05b",
+    "after": "0311f38aa954798a29aa86a4133bca68fde8410d180c454bb0539d6e5800f05b",
+    "file": null
+  },
+  "vllm_ascend/distributed/kv_transfer/kvaf/pd/config.py": {
+    "before": "93016a261a7d43b49e6ad6b61c7752e36de40de135b4cdabacec245d2eb85cc7",
+    "after": "93016a261a7d43b49e6ad6b61c7752e36de40de135b4cdabacec245d2eb85cc7",
+    "file": null
+  },
+  "vllm_ascend/distributed/kv_transfer/kvaf/pd/scheduler.py": {
+    "before": "a4e39d75247d59fe422e46295ef1e7ac55a915a8875d90791d030d46a9e23f9b",
+    "after": "a4e39d75247d59fe422e46295ef1e7ac55a915a8875d90791d030d46a9e23f9b",
+    "file": null
+  },
+  "vllm_ascend/distributed/kv_transfer/kvaf/pd/runner.py": {
+    "before": "a18a7269d6f7826b9c6a4ed530ecc89862bc5ba04e105941f1fe2c3ba950f806",
+    "after": "a18a7269d6f7826b9c6a4ed530ecc89862bc5ba04e105941f1fe2c3ba950f806",
+    "file": null
+  }
+}

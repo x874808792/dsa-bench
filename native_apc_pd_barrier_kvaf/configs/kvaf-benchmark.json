@@ -1,0 +1,13 @@
+{
+  "run_id": "kvaf-bench-001",
+  "capacity_dir": "/dev/shm/benchmark-kvaf",
+  "kv_trace": "off",
+  "trace_dir": "/home/local_kiwi/kvaf_trace/host_bs1_001",
+  "barrier": {
+    "url": "http://141.62.38.24:1998",
+    "token": "26eee17168692ce0ed0a8d45e913f61116b03bbf73298b5fa646bd55b888b5c3",
+    "rank_base": 0,
+    "poll_seconds": 0.01,
+    "lease_seconds": 5
+  }
+}

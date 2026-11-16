@@ -1,0 +1,324 @@
+"""Phase 1 live runner: exact P_i/D_i placement + full-KV-ready admission.
+
+Metrics are correctness evidence and client end-to-end latency only. No SSE
+chunk is counted as a token, no NPU simultaneity is inferred from HTTP timing.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+
+from .protocol import BarrierError, make_manifest
+
+
+def load_env(path):
+    values = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.removeprefix("export ").split("=", 1)
+                values[key.strip()] = value.strip().strip('"\'')
+    values.update(os.environ)
+    return values
+
+
+def lengths(text):
+    result = tuple(int(v) for v in text.split(","))
+    if not result or min(result) <= 0 or len(result) != len(set(result)):
+        raise argparse.ArgumentTypeError("use unique positive integers separated by commas")
+    return result
+
+
+def load_prompts(path, count, length, tokenizer_path=None):
+    tokenizer = None
+    prompts = []
+    with Path(path).open() as f:
+        for line in f:
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            ids = obj.get("prompt_token_ids")
+            if ids is None:
+                if not tokenizer_path:
+                    raise BarrierError("text JSONL needs --tokenizer LOCAL_MODEL_DIR")
+                if tokenizer is None:
+                    from transformers import AutoTokenizer
+                    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)
+                text = obj.get("prompt", obj.get("text"))
+                if not isinstance(text, str):
+                    raise BarrierError("JSONL requires prompt_token_ids, prompt or text")
+                ids = tokenizer.encode(text, add_special_tokens=False)
+            if not isinstance(ids, list) or len(ids) < length or any(type(v) is not int or v < 0 for v in ids):
+                raise BarrierError(f"prompt {len(prompts)} must contain at least {length} valid token IDs")
+            prompts.append(ids[:length])
+            if len(prompts) == count:
+                break
+    if len(prompts) != count:
+        raise BarrierError(f"need {count} independent JSONL rows, got {len(prompts)}")
+    return prompts
+
+
+def validate_trace(state, events):
+    e = state["epoch"]
+    if not e or e["status"] != "COMPLETE":
+        raise BarrierError("epoch did not complete")
+    requests = e["manifest"]["requests"]
+    release = [i for i, x in enumerate(events) if x["event"] == "BARRIER_RELEASED"]
+    if len(release) != 1:
+        raise BarrierError("exactly one release event required")
+    ready, started, finished = {}, {}, set()
+    for i, row in enumerate(events):
+        event = row["event"]
+        if event == "BARRIER_ABORTED":
+            raise BarrierError("trace contains an abort")
+        if event in {"D_KV_READY", "D_FIRST_SCHEDULED", "D_REQUEST_FINISHED"}:
+            rid = row["request_id"]
+            if requests.get(rid) != row["decode_rank"] or row["prefill_rank"] != row["decode_rank"]:
+                raise BarrierError("trace rank mapping mismatch")
+            if event == "D_KV_READY":
+                if i >= release[0] or rid in ready:
+                    raise BarrierError("invalid/duplicate KV ready event")
+                ready[rid] = row
+            elif event == "D_FIRST_SCHEDULED":
+                if i <= release[0] or rid in started or rid not in ready:
+                    raise BarrierError("invalid/duplicate first scheduling event")
+                if row.get("batch_size") != e["manifest"]["batch"]:
+                    raise BarrierError("actual first scheduler batch mismatch")
+                before = ready[rid]
+                if (row.get("source_clock_domain") != before.get("source_clock_domain")
+                        or row.get("source_timestamp_monotonic_ns", -1) < before.get("source_timestamp_monotonic_ns", 0)):
+                    raise BarrierError("invalid local event clock order")
+                started[rid] = row
+            else:
+                finished.add(rid)
+    if set(ready) != set(requests) or set(started) != set(requests) or finished != set(requests):
+        raise BarrierError("trace is incomplete")
+    return {"all_kv_ready_before_release": True, "all_first_schedules_after_release": True,
+            "one_to_one_rank_mapping": True, "actual_first_scheduler_batch": e["manifest"]["batch"],
+            "worker_simultaneous_execution_verified": False,
+            "full_layerwise_transfer_verified": False}
+
+
+async def run_case(a, input_tokens, output_tokens, batch):
+    count = a.dp_size * batch
+    prompts = load_prompts(a.prompts_jsonl, count, input_tokens, a.tokenizer)
+    manifest = make_manifest(uuid.uuid4().hex, a.dp_size, batch, input_tokens, output_tokens, a.timeout)
+    eid = manifest["epoch_id"]
+    result_dir = a.results / eid
+    result_dir.mkdir(parents=True)
+    report = {"phase": 1, "mode": "decode-barrier", "manifest": manifest,
+              "status": "FAILED", "metric_source": "D Scheduler + coordinator + client usage",
+              "decode_tpot": None, "decode_tps": None, "mtp_acceptance": None,
+              "metrics_note": "Phase 1 verifies admission; steady-state/worker metrics are not implemented here."}
+    token = a.token_file.read_text().strip()
+    control_headers = {"Authorization": "Bearer " + token}
+    api_headers = {"Authorization": "Bearer " + a.api_key} if a.api_key else {}
+    limits = httpx.Limits(max_connections=count + 16, max_keepalive_connections=count + 16)
+    tasks = []
+    created = False
+    async with httpx.AsyncClient(timeout=httpx.Timeout(a.timeout), limits=limits, trust_env=False) as client:
+        async def control(path, data=None):
+            kwargs = {"headers": control_headers, "timeout": 5.0}
+            if data is None:
+                response = await client.get(a.coordinator.rstrip("/") + path, **kwargs)
+            else:
+                response = await client.post(a.coordinator.rstrip("/") + path, json=data, **kwargs)
+            # Include coordinator rejection details.
+            if response.is_error:
+                detail = response.text.replace(token, "<redacted>")[:2000]
+                raise BarrierError(
+                    f"Coordinator {path} HTTP {response.status_code}: {detail}"
+                )
+            response.raise_for_status()
+            return response.json()
+
+        async def request_one(rid, rank, prompt):
+            payload = {"model": a.model, "prompt": prompt, "max_tokens": output_tokens,
+                       "min_tokens": output_tokens, "ignore_eos": True, "temperature": 0,
+                       "stream": True, "stream_options": {"include_usage": True},
+                       "cache_salt": rid, "request_id": rid,
+                       "kv_transfer_params": {"benchmark_barrier": {"epoch_id": eid, "request_id": rid}}}
+            headers = dict(api_headers, **{"X-Request-Id": rid, "X-PD-Prefill-Rank": str(rank),
+                                          "X-PD-Decode-Rank": str(rank)})
+            start = time.monotonic()
+            done = False
+            usage = None
+            first = None
+            async with client.stream("POST", a.proxy.rstrip("/") + "/v1/completions", json=payload, headers=headers) as response:
+                response.raise_for_status()
+                if (response.headers.get("X-PD-Prefill-Rank") != str(rank)
+                        or response.headers.get("X-PD-Decode-Rank") != str(rank)):
+                    raise BarrierError("proxy did not acknowledge exact P_i/D_i route")
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
+                        done = True
+                        continue
+                    obj = json.loads(raw)
+                    if "error" in obj:
+                        raise BarrierError(str(obj["error"]))
+                    if obj.get("usage"):
+                        usage = obj["usage"]
+                    if any(c.get("text") or (c.get("delta") or {}).get("content") for c in obj.get("choices", [])) and first is None:
+                        first = time.monotonic()
+            if not done or not usage or usage.get("prompt_tokens") != input_tokens or usage.get("completion_tokens") != output_tokens:
+                raise BarrierError(f"{rid}: incomplete SSE or usage mismatch: {usage}, done={done}")
+            return {"request_id": rid, "prefill_rank": rank, "decode_rank": rank, "usage": usage,
+                    "client_ttft_ms": (first - start) * 1000 if first else None,
+                    "client_e2e_ms": (time.monotonic() - start) * 1000}
+
+        async def wait_status(allowed):
+            deadline = time.monotonic() + a.timeout
+            last = None
+            last_emit = 0.0
+            began = time.monotonic()
+            while time.monotonic() < deadline:
+                for task in tasks:
+                    if task.done() and not task.cancelled() and task.exception():
+                        raise task.exception()
+                state = await control("/state")
+                e = state["epoch"]
+                if not e or e["manifest"]["epoch_id"] != eid:
+                    raise BarrierError("coordinator epoch changed")
+                progress = (e["status"], len(e["ready"]), len(e["finished"]))
+                if progress != last or time.monotonic() - last_emit >= 5:
+                    n = len(e["ready"])
+                    bar = "#" * (20 * n // count) + "." * (20 - 20 * n // count)
+                    print(f"[{e['status']:<10}] KV Ready [{bar}] {n}/{count} | Finished {len(e['finished'])}/{count} | elapsed={time.monotonic() - began:.1f}s", flush=True)
+                    last = progress
+                    last_emit = time.monotonic()
+                if e["status"] == "ABORTED":
+                    raise BarrierError(e["reason"])
+                if e["status"] in allowed:
+                    if e["status"] != "PREPARING" or len(e["armed"]) == a.dp_size:
+                        return state
+                await asyncio.sleep(0.05)
+            raise BarrierError("CLIENT_TIMEOUT")
+
+        try:
+            response = await client.get(a.proxy.rstrip("/") + "/pd/routing", headers=api_headers, timeout=5)
+            response.raise_for_status()
+            routing = response.json()
+            if routing.get("policy") != "explicit-endpoint-rank" or routing.get("backend_rank_headers") is not False:
+                raise BarrierError("proxy lacks explicit endpoint routing contract")
+            for role in ("prefill", "decode"):
+                entries = routing.get(role, [])
+                if (len(entries) != a.dp_size or [r.get("rank") for r in entries] != list(range(a.dp_size))
+                        or not all(r.get("available") for r in entries)):
+                    raise BarrierError(f"{role} must have exactly {a.dp_size} available endpoints")
+            state = await control("/state")
+            if len(state["nodes"]) != a.dp_size:
+                raise BarrierError("D barrier scheduler registration missing; check D startup hook")
+            block_sizes = {s for n in state["nodes"].values() for s in n["capacity"]["group_block_sizes"]}
+            for size in block_sizes:
+                if input_tokens % size:
+                    raise BarrierError(f"Phase 1 requires input aligned to all group block sizes; input={input_tokens} block={size}")
+                signatures = {tuple(p[:size]) for p in prompts}
+                if len(signatures) != count:
+                    raise BarrierError(f"prompts share their first KV block of {size} tokens; provide independent rows")
+            report["prompt_sha256"] = [hashlib.sha256(json.dumps(p).encode()).hexdigest() for p in prompts]
+            report["routing"] = routing
+            print(f"\n场景: P DP{a.dp_size} ↔ D DP{a.dp_size}, BS={batch}, Input={input_tokens}, Output={output_tokens}", flush=True)
+            print("过程: 无 APC warmup；P Prefill → D KV Ready → 全局释放 → Decode", flush=True)
+            print("数据来源: D Scheduler + Coordinator 事件；客户端 token 数取自 usage。", flush=True)
+            await control("/epochs", manifest)
+            created = True
+            await wait_status({"PREPARING"})
+            tasks = [asyncio.create_task(request_one(rid, rank, prompt))
+                     for (rid, rank), prompt in zip(manifest["requests"].items(), prompts)]
+            await wait_status({"READY"})
+            await control("/release", {"epoch_id": eid})
+            state = await wait_status({"COMPLETE"})
+            report["requests"] = await asyncio.wait_for(asyncio.gather(*tasks), timeout=a.timeout)
+            events = (await control("/events"))["events"]
+            report["validation"] = validate_trace(state, events)
+            # Drain is required before starting the next input/batch case.
+            deadline = time.monotonic() + min(30, a.timeout)
+            while any(n["drained_epoch"] != eid for n in state["nodes"].values()):
+                if time.monotonic() > deadline:
+                    raise BarrierError("DRAIN_TIMEOUT: restart D before another epoch")
+                await asyncio.sleep(0.05)
+                state = await control("/state")
+            report["status"] = "PASSED"
+            print("结果: PASS — 全部请求先 KV Ready，再全局释放；首轮 Scheduler Batch 符合目标。", flush=True)
+        except BaseException as exc:
+            report["error"] = f"{type(exc).__name__}: {exc}"
+            print("\n*** PHASE 1 FAILED *** " + report["error"], file=sys.stderr, flush=True)
+            if created:
+                try:
+                    await control("/abort", {"epoch_id": eid, "reason": report["error"]})
+                except Exception:
+                    pass
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            if created:
+                try:
+                    report["coordinator"] = await control("/state")
+                    events = (await control("/events"))["events"]
+                    (result_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+                except Exception as exc:
+                    report["trace_fetch_error"] = str(exc)
+            (result_dir / "summary.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+            print(f"报告: {result_dir / 'summary.json'}", flush=True)
+    return report
+
+
+def main(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env", type=Path, default=Path(".env"))
+    early, _ = pre.parse_known_args(raw)
+    env = load_env(early.env)
+    p = argparse.ArgumentParser(description=__doc__, parents=[pre])
+    p.add_argument("--pd-disag", action="store_true")
+    p.add_argument("--pd-mode", choices=["decode-barrier"], default="decode-barrier")
+    p.add_argument("--proxy", default=env.get("A5_BENCH_PD_PROXY_URL"))
+    p.add_argument("--coordinator", default=env.get("A5_BENCH_BARRIER_URL"))
+    p.add_argument("--token-file", type=Path, default=env.get("A5_BENCH_BARRIER_TOKEN_FILE"))
+    p.add_argument("--dp-size", type=int, default=int(env.get("DECODE_DP_SIZE", "8")))
+    p.add_argument("--model", default=env.get("SERVED_MODEL_NAME", "glm"))
+    p.add_argument("--api-key", default=env.get("OPENAI_API_KEY", ""))
+    p.add_argument("--input", type=lengths, default=(8192,))
+    p.add_argument("--output", type=lengths, default=(128,))
+    p.add_argument("--batch-sizes", type=lengths, default=(1,))
+    p.add_argument("--prompts-jsonl", default=env.get("A5_BENCH_PROMPTS_JSONL"))
+    p.add_argument("--tokenizer", default=env.get("A5_BENCH_TOKENIZER_PATH"))
+    p.add_argument("--timeout", type=float, default=float(env.get("A5_BENCH_TIMEOUT_SECONDS", "600")))
+    p.add_argument("--results", type=Path, default=Path("results/pd_barrier_phase1"))
+    a = p.parse_args(raw)
+    if not a.pd_disag:
+        p.error("--pd-disag is required")
+    if not all((a.proxy, a.coordinator, a.token_file, a.prompts_jsonl)):
+        p.error("--proxy, --coordinator, --token-file and --prompts-jsonl are required (or set .env)")
+    async def sweep():
+        for inp in a.input:
+            for out in a.output:
+                for batch in a.batch_sizes:
+                    await run_case(a, inp, out, batch)
+    try:
+        asyncio.run(sweep())
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
