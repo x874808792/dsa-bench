@@ -1,0 +1,299 @@
+"""One validated, immutable-on-disk configuration for every workflow."""
+
+from __future__ import annotations
+import copy
+import math
+from pathlib import Path
+from urllib.parse import urlparse
+import yaml
+
+SCENARIOS = ("native-apc", "mooncake-barrier", "mooncake-lb", "kvaf-barrier", "kvaf-lb")
+FIELDS = {
+    "": {
+        "version",
+        "scenario",
+        "model",
+        "tokenizer",
+        "api_key_env",
+        "topology",
+        "proxy",
+        "barrier",
+        "data",
+        "test",
+        "metrics",
+        "trace",
+        "results",
+        "apc",
+    },
+    "topology": {"mixed", "prefill", "decode"},
+    "role": {
+        "host",
+        "port",
+        "dp",
+        "tp",
+        "pp",
+        "url",
+        "urls",
+        "routing",
+        "max_model_len",
+    },
+    "proxy": {"url", "bind"},
+    "barrier": {"url", "bind", "token_file"},
+    "data": {"source", "path", "text_field", "seed", "length_policy"},
+    "test": {
+        "input",
+        "output",
+        "batch",
+        "concurrency",
+        "requests",
+        "timeout",
+        "repeat",
+    },
+    "metrics": {"trim", "mtp_urls", "token_ids"},
+    "apc": {"max_uncached"},
+    "trace": {"mode", "directory", "paths"},
+}
+DEFAULTS = {
+    "version": 1,
+    "scenario": "native-apc",
+    "model": "glm",
+    "api_key_env": "OPENAI_API_KEY",
+    "data": {
+        "source": "synthetic",
+        "seed": 1024,
+        "length_policy": "exact",
+        "text_field": "prompt",
+    },
+    "test": {"input": [8192], "output": [1024], "timeout": 600, "repeat": 1},
+    "metrics": {"trim": 0.1, "mtp_urls": [], "token_ids": True},
+    "trace": {"mode": "off", "directory": ".bench/trace", "paths": []},
+    "apc": {"max_uncached": 512},
+    "results": "results",
+    "proxy": {},
+    "barrier": {},
+    "topology": {},
+}
+
+
+def _keys(obj, section):
+    if not isinstance(obj, dict):
+        raise ValueError(f"{section or 'config'} must be a mapping")
+    unknown = set(obj) - FIELDS[section]
+    if unknown:
+        raise ValueError(f"unknown {section or 'config'} keys: {sorted(unknown)}")
+
+
+def positive(value, name):
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name}: expected positive integer")
+    return value
+
+
+def url(value):
+    p = urlparse(str(value))
+    if (
+        p.scheme not in ("http", "https")
+        or not p.hostname
+        or p.username
+        or p.password
+        or p.query
+        or p.fragment
+        or p.path not in ("", "/")
+    ):
+        raise ValueError(f"expected base HTTP(S) URL without credentials/path: {value}")
+    try:
+        p.port
+    except ValueError as exc:
+        raise ValueError("invalid URL port") from exc
+    return str(value).rstrip("/")
+
+
+def sequence(value, name):
+    if isinstance(value, str):
+        value = [int(x) for x in value.split(",")]
+    if type(value) is int:
+        value = [value]
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{name}: nonempty integer list required")
+    for x in value:
+        positive(x, name)
+    if len(set(value)) != len(value):
+        raise ValueError(f"{name}: duplicates")
+    return value
+
+
+def endpoints(role):
+    if "urls" in role:
+        return [url(u) for u in role["urls"]]
+    if "url" in role:
+        return [url(role["url"])]
+    return [url(f"http://{role['host']}:{role['port'] + i}") for i in range(role["dp"])]
+
+
+def load(path="bench.yaml", overrides=None):
+    path = Path(path).resolve()
+    raw = yaml.safe_load(path.read_text())
+    _keys(raw, "")
+    c = copy.deepcopy(DEFAULTS)
+    for k, v in raw.items():
+        if k in DEFAULTS and isinstance(DEFAULTS[k], dict):
+            _keys(v, k)
+            c[k].update(v)
+        else:
+            c[k] = v
+    for k, v in (overrides or {}).items():
+        if v is None:
+            continue
+        if k in ("scenario", "results"):
+            c[k] = v
+        elif k == "trim":
+            c["metrics"]["trim"] = v
+        else:
+            c["test"][k] = v
+    if c["version"] != 1:
+        raise ValueError("unsupported config version")
+    if c["scenario"] not in SCENARIOS:
+        raise ValueError(f"scenario must be one of {SCENARIOS}")
+    barrier = c["scenario"].endswith("-barrier")
+    lb = c["scenario"].endswith("-lb")
+    c["test"].setdefault("concurrency" if lb else "batch", [1])
+    if lb:
+        c["test"].setdefault("requests", 128)
+    if lb and "batch" in c["test"]:
+        raise ValueError(
+            "load balance uses concurrency, not per-rank batch; remove test.batch"
+        )
+    if not lb and any(k in c["test"] for k in ("concurrency", "requests")):
+        raise ValueError("APC/barrier use batch, not concurrency/requests")
+    for key in ("input", "output", "concurrency" if lb else "batch"):
+        c["test"][key] = sequence(c["test"][key], key)
+    for key in ("repeat", *(["requests"] if lb else [])):
+        positive(c["test"][key], key)
+    timeout = c["test"]["timeout"]
+    if (
+        type(timeout) not in (float, int)
+        or not math.isfinite(timeout)
+        or not 1 <= timeout <= 86400
+    ):
+        raise ValueError("timeout must be 1..86400 seconds")
+    if type(c["apc"]["max_uncached"]) is not int or c["apc"]["max_uncached"] < 0:
+        raise ValueError("apc.max_uncached must be nonnegative integer")
+    if type(c["metrics"]["token_ids"]) is not bool:
+        raise ValueError("metrics.token_ids must be boolean")
+    trim = c["metrics"]["trim"]
+    if type(trim) not in (float, int) or not math.isfinite(trim) or not 0 <= trim < 0.5:
+        raise ValueError("metrics.trim must be [0,0.5)")
+    roles = ("mixed",) if c["scenario"] == "native-apc" else ("prefill", "decode")
+    for name in roles:
+        r = c["topology"].get(name)
+        if r is None:
+            raise ValueError(f"topology.{name} is required")
+        _keys(r, "role")
+        r.setdefault("tp", 1)
+        r.setdefault("pp", 1)
+        r.setdefault("routing", "endpoints")
+        for k in ("dp", "tp", "pp"):
+            positive(r.get(k), f"{name}.{k}")
+        if r["routing"] not in ("endpoints", "header"):
+            raise ValueError("routing must be endpoints or header")
+        forms = sum(("urls" in r, "url" in r, "host" in r or "port" in r))
+        if forms != 1:
+            raise ValueError(f"{name}: use exactly one of urls, url, host+port")
+        if "urls" in r and (not isinstance(r["urls"], list) or not r["urls"]):
+            raise ValueError("urls must be nonempty list")
+        if "host" in r or "port" in r:
+            if not isinstance(r.get("host"), str) or not r["host"]:
+                raise ValueError("host required")
+            positive(r.get("port"), "port")
+            if r["port"] + r["dp"] - 1 > 65535:
+                raise ValueError("port range exceeds 65535")
+        es = endpoints(r)
+        if len(set(es)) != len(es):
+            raise ValueError("duplicate endpoints")
+        if r["routing"] == "endpoints" and len(es) != r["dp"]:
+            raise ValueError("endpoints routing requires one HTTP endpoint per rank")
+        if r["routing"] == "header" and (len(es) != 1 or name != "mixed"):
+            raise ValueError(
+                "header routing is only supported for one Native APC endpoint"
+            )
+        if "max_model_len" in r:
+            positive(r["max_model_len"], "max_model_len")
+            if max(c["test"]["input"]) + max(c["test"]["output"]) > r["max_model_len"]:
+                raise ValueError("input + output exceeds declared max_model_len")
+    if c["scenario"] != "native-apc":
+        c["proxy"]["url"] = url(c["proxy"].get("url", "http://127.0.0.1:1999"))
+        if barrier or c["scenario"].startswith("kvaf"):
+            if c["topology"]["prefill"]["dp"] != c["topology"]["decode"]["dp"]:
+                raise ValueError("barrier/KVAF paired routing requires matching P/D DP")
+    if barrier:
+        c["barrier"]["url"] = url(c["barrier"].get("url", "http://127.0.0.1:1998"))
+        for name in roles:
+            if c["topology"][name]["tp"] != 1 or c["topology"][name]["pp"] != 1:
+                raise ValueError("verified barrier adapter requires TP=PP=1")
+    if c["data"]["source"] not in ("synthetic", "jsonl"):
+        raise ValueError("data.source must be synthetic or jsonl")
+    if c["data"]["length_policy"] not in ("exact", "truncate"):
+        raise ValueError("length_policy must be exact or truncate")
+    if c["data"]["source"] == "jsonl" and not c["data"].get("path"):
+        raise ValueError("data.path required for jsonl")
+    if c["trace"]["mode"] not in ("off", "host", "sdk"):
+        raise ValueError("trace.mode must be off/host/sdk")
+    if c["trace"]["mode"] != "off" and not c["scenario"].startswith("kvaf"):
+        raise ValueError("KV trace currently supported only by KVAF adapter")
+    for section, key in [
+        ("data", "path"),
+        ("trace", "directory"),
+        ("barrier", "token_file"),
+    ]:
+        if section == "barrier":
+            c[section].setdefault(key, ".bench/barrier.token")
+        if c[section].get(key):
+            c[section][key] = str((path.parent / c[section][key]).resolve())
+    c["trace"]["paths"] = [
+        str((path.parent / p).resolve()) for p in c["trace"]["paths"]
+    ]
+    if "mtp_urls" not in raw.get("metrics", {}):
+        c["metrics"]["mtp_urls"] = endpoints(
+            c["topology"]["mixed" if c["scenario"] == "native-apc" else "decode"]
+        )
+    c["metrics"]["mtp_urls"] = [url(u) for u in c["metrics"]["mtp_urls"]]
+    c["results"] = str((path.parent / c["results"]).resolve())
+    if c.get("tokenizer"):
+        c["tokenizer"] = str((path.parent / c["tokenizer"]).resolve())
+    c["_config_path"] = str(path)
+    return c
+
+
+def template(scenario):
+    c = {
+        "version": 1,
+        "scenario": scenario,
+        "model": "glm",
+        "tokenizer": "/home/models/glm5-mtp-4l",
+    }
+    if scenario == "native-apc":
+        c["topology"] = {
+            "mixed": {
+                "url": "http://141.62.38.24:9000",
+                "dp": 8,
+                "tp": 1,
+                "routing": "header",
+            }
+        }
+    else:
+        c["topology"] = {
+            k: {"host": h, "port": 8300, "dp": 8, "tp": 1}
+            for k, h in [("prefill", "141.62.38.12"), ("decode", "141.62.38.24")]
+        }
+        c["proxy"] = {"url": "http://141.62.38.24:1999"}
+        if scenario.endswith("barrier"):
+            c["barrier"] = {"url": "http://141.62.38.24:1998"}
+    c["data"] = {"source": "synthetic"}
+    c["test"] = {"input": [8192], "output": [1024]}
+    c["test"].update(
+        {"concurrency": [8, 16, 32], "requests": 256}
+        if scenario.endswith("-lb")
+        else {"batch": [1, 2, 4]}
+    )
+    c["trace"] = {"mode": "off"}
+    return c

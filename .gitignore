@@ -1,22 +1,12 @@
-
-# Python 缓存及安装元数据
 __pycache__/
 *.py[cod]
 *.egg-info/
-
-# 运行输出
-logs/
+.pytest_cache/
+.venv/
+build/
+dist/
 results/
-collected/
-*.log
-
-# 本地凭据和实际部署配置
-barrier.token
-.env
-.env.*
-!.env.example
-!.env.*.example
-configs/kvaf-benchmark.json
-
-# 自动补丁备份
-*.before_benchmark*
+logs/
+.bench/
+bench.yaml
+*.token

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsa-bench"
+version = "1.0.0"
+description = "Native APC and disaggregated Mooncake/KVAF inference benchmarks"
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.27,<1", "PyYAML>=6,<7"]
+
+[project.optional-dependencies]
+services = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1"]
+data = ["transformers>=4.45,<6"]
+test = ["pytest>=8", "fastapi>=0.115,<1", "uvicorn>=0.30,<1"]
+
+[project.scripts]
+dsa-bench = "dsa_bench.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dsa_bench*", "pd_barrier*"]
+
+[tool.setuptools.package-data]
+pd_barrier = ["verified_api.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+
+[tool.ruff.lint]
+select = ["F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Upstream fixture globals are supplied by barrier_fakes when the fixture is loaded.
+"tests/fixtures/upstream_remote_hooks.py" = ["F821"]
+
+[tool.ruff.format]
+exclude = ["tests/fixtures/upstream_remote_hooks.py"]

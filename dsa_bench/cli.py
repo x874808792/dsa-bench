@@ -1,0 +1,164 @@
+"""Single CLI, with machine-readable output separate from progress."""
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+import yaml
+from . import __version__
+from .config import load, SCENARIOS, template
+from .reporting import render, save_csv
+
+
+def parser():
+    p = argparse.ArgumentParser(
+        prog="dsa-bench", description="Native APC / Mooncake / KVAF inference benchmark"
+    )
+    p.add_argument("--version", action="version", version=__version__)
+    sub = p.add_subparsers(dest="command", required=True)
+    for name in ("init", "prepare", "doctor", "run", "report", "services", "install"):
+        s = sub.add_parser(name)
+        if name not in ("report", "install"):
+            s.add_argument("--config", default="bench.yaml")
+        if name in ("init", "run"):
+            s.add_argument("--scenario", choices=SCENARIOS)
+        if name in ("doctor", "run", "report"):
+            s.add_argument("--json", action="store_true")
+        if name in ("run", "report"):
+            display = s.add_mutually_exclusive_group()
+            display.add_argument("--short", action="store_true")
+            display.add_argument("--verbose", action="store_true")
+        if name == "run":
+            for key in ("input", "output", "batch", "concurrency"):
+                s.add_argument("--" + key)
+            s.add_argument("--requests", type=int)
+            s.add_argument("--repeat", type=int)
+            s.add_argument("--timeout", type=float)
+            s.add_argument("--trim", type=float)
+            s.add_argument("--results")
+        elif name == "services":
+            s.add_argument(
+                "action", choices=["start", "stop", "status", "proxy", "coordinator"]
+            )
+        elif name == "report":
+            s.add_argument("path", type=Path)
+            s.add_argument("--trace-path", action="append", default=[])
+        elif name == "install":
+            s.add_argument("--ascend-root", type=Path, required=True)
+            s.add_argument("--connector", choices=["mooncake", "kvaf"], required=True)
+            s.add_argument("--check", action="store_true")
+            s.add_argument("--restore", action="store_true")
+    return p
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
+    try:
+        if a.command == "init":
+            path = Path(a.config)
+            if path.exists():
+                raise ValueError(f"{path} exists; refusing to overwrite")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                yaml.safe_dump(template(a.scenario or "native-apc"), sort_keys=False)
+            )
+            print(path)
+            return 0
+        if a.command == "install":
+            from .install import install
+
+            print(install(a.ascend_root, a.connector, restore=a.restore, check=a.check))
+            return 0
+        if a.command == "report":
+            from .trace import summarize_trace
+
+            paths = (
+                [a.path] if a.path.is_file() else sorted(a.path.rglob("summary.json"))
+            )
+            if not paths:
+                raise ValueError("no summary.json found")
+            reports = []
+            for path in paths:
+                r = json.loads(path.read_text())
+                if a.trace_path:
+                    r["kv_trace"] = summarize_trace(
+                        a.trace_path, case_id=r.get("case_id")
+                    )
+                reports.append(r)
+                if not a.json:
+                    print(render(r, a.verbose))
+                    print("报告:", path)
+            if a.json:
+                print(json.dumps(reports, ensure_ascii=False))
+            return 0
+        overrides = {
+            k: getattr(a, k, None)
+            for k in (
+                "scenario",
+                "input",
+                "output",
+                "batch",
+                "concurrency",
+                "requests",
+                "repeat",
+                "timeout",
+                "trim",
+                "results",
+            )
+        }
+        c = load(a.config, overrides if a.command == "run" else None)
+        if a.command == "prepare":
+            from .runtime import prepare
+
+            print(prepare(c))
+            print(
+                "将 bench.yaml、.bench/deployment.json 和 barrier.token 同步到 P/D，设置 DSA_BENCH_CONFIG 后启动 vLLM。"
+            )
+            return 0
+        if a.command == "services":
+            from .services import serve, manage
+
+            if a.action in ("proxy", "coordinator"):
+                serve(c, a.action)
+            else:
+                print(json.dumps(manage(c, a.action), indent=2))
+            return 0
+        from .doctor import check
+
+        diagnostic = asyncio.run(check(c))
+        if a.command == "doctor":
+            print(json.dumps(diagnostic, ensure_ascii=False, indent=2))
+            return 0 if diagnostic["ok"] else 1
+        if not diagnostic["ok"]:
+            print(json.dumps(diagnostic, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
+        for row in diagnostic["checks"]:
+            if row.get("warning"):
+                print("提示: " + row["warning"], file=sys.stderr)
+        c["_preflight"] = diagnostic
+        from .workflows import sweep
+
+        def emit(text):
+            print(text, file=sys.stderr, flush=True)
+
+        def completed(report, directory):
+            save_csv(directory / "metrics.csv", report)
+            if not a.json:
+                print(render(report, a.verbose), flush=True)
+                print("报告:", directory / "summary.json", flush=True)
+
+        root, index = asyncio.run(sweep(c, emit, completed))
+        if a.json:
+            print(
+                json.dumps({"results": str(root), "cases": index}, ensure_ascii=False)
+            )
+        else:
+            print("测试矩阵:", root / "index.json")
+        return 1 if any(r["status"] == "FAILED" for r in index) else 0
+    except KeyboardInterrupt:
+        print("已取消；当前结果及错误状态已保留。", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1

@@ -1,0 +1,140 @@
+"""Short and verbose are views of identical stored measurements."""
+
+import csv
+import json
+from .metrics import client_summary
+
+
+def fmt(v):
+    return "N/A" if v is None else f"{v:.3f}"
+
+
+def pct(v):
+    return "N/A" if v is None else f"{v:.2%}"
+
+
+def render(r, verbose=False):
+    c = r.get("config", {})
+    perf = r.get("performance", {})
+    client = r.get("client", {})
+    lines = [
+        f"\n场景: {r.get('scenario', r.get('mode', '?'))} | 模型: {r.get('model', '?')} | 数据: {r.get('data_source', '?')}",
+        f"Input={r.get('input_tokens', '?')} Output={r.get('output_tokens', '?')} | "
+        + (
+            f"全局并发={r['concurrency']}"
+            if "concurrency" in r
+            else f"每 Rank 目标 BS={r.get('batch', '?')}"
+        ),
+        f"正确性: {r.get('status')} | BS: {r.get('batch_status', perf.get('batch_status', 'UNAVAILABLE'))}",
+    ]
+    for name, v in r.get("topology", {}).items():
+        lines.append(f"{name}: DP{v['dp']} TP{v['tp']} PP{v.get('pp', 1)}（配置声明）")
+    if r.get("error"):
+        lines.append("ERROR: " + r["error"])
+    lines += [
+        "指标（ms）                 count       mean        p50        p95        p99"
+    ]
+    values = [
+        ("E2E / client", client.get("e2e_ms", {})),
+        ("TTFT / client", client.get("ttft_ms", {})),
+        ("TPOT / client", client.get("tpot_ms", {})),
+        ("TPOT / SSE 窗口", client.get("observation_window", {}).get("tpot_ms", {})),
+        ("TPOT / Scheduler", perf.get("overall_tpot_observation_normalized_ms", {})),
+    ]
+    for label, s in values:
+        lines.append(
+            f"{label:<26} {s.get('count', 0):>5} "
+            + " ".join(f"{fmt(s.get(k)):>10}" for k in ("mean", "p50", "p95", "p99"))
+        )
+    lines.append(
+        "TPS（客户端输出窗口）: "
+        + fmt(client.get("observation_window", {}).get("output_tps"))
+        + " token/s；不是 Scheduler Decode TPS"
+    )
+    mtp = r.get("mtp", {})
+    acceptance = perf.get("mtp_acceptance") if perf else mtp.get("acceptance")
+    lines += [
+        f"TPS（E2E 输出）: {fmt(client.get('output_tps'))} token/s | TPS（Decode 窗口）: {fmt(perf.get('global_decode_tps'))} token/s",
+        f"MTP: {pct(acceptance)} | "
+        + (
+            perf.get("mtp_note", "")
+            if perf
+            else mtp.get("note", mtp.get("reason", "未采集"))
+        ),
+        f"请求: 成功 {client.get('successful', 0)} / 失败 {client.get('failed', 0)}",
+    ]
+    if mtp.get("reason"):
+        lines.append("MTP 提示: " + mtp["reason"])
+    if r.get("scheduler_reason"):
+        lines.append(r["scheduler_reason"])
+    if r.get("batch_status") == "TARGET_NOT_MET":
+        lines.append("测量窗口内未持续达到目标 Batch；性能结果已保留。")
+    if verbose:
+        lines.append("配置: " + json.dumps(c, ensure_ascii=False, sort_keys=True))
+        lines.append("Rank 指标:")
+        for rank, row in perf.get("per_rank", {}).items():
+            lines.append(f"  D{rank}: " + json.dumps(row, ensure_ascii=False))
+        if not perf:
+            ranks = sorted(
+                {v["decode_rank"] for v in r.get("requests", []) if "decode_rank" in v}
+            )
+            for rank in ranks:
+                subset = [v for v in r["requests"] if v.get("decode_rank") == rank]
+                lines.append(
+                    f"  D{rank} 客户端请求分组（非 Scheduler 窗口）: "
+                    + json.dumps(client_summary(subset), ensure_ascii=False)
+                )
+            if not ranks:
+                lines.append("  N/A：没有可验证的请求 Rank 映射")
+    trace = r.get("kv_trace")
+    if trace:
+        lines.append(
+            f"KV trace: {trace['status']} | 覆盖 {trace['coverage']} | 丢事件 {trace['dropped_events_reported']}"
+        )
+        for stage, v in trace["spans_ms"].items():
+            lines.append(
+                f"  {stage}: count={v['count']} mean={fmt(v['mean'])} p95={fmt(v['p95'])} max={fmt(v['max'])} ms"
+            )
+        lines.append(
+            "  bytes: "
+            + json.dumps(trace["bytes"])
+            + " | SDK profile (us): "
+            + json.dumps(trace["sdk_profile_us"])
+        )
+        if verbose:
+            lines.append("  Rank trace: " + json.dumps(trace["per_rank"]))
+        lines.append(trace["note"])
+    for w in r.get("warnings", []) + perf.get("warnings", []):
+        lines.append("提示: " + w)
+    lines.append(
+        "TPOT 来源不同不可直接混比；MTP 批量输出观测不是设备逐 token 发射时间。"
+    )
+    return "\n".join(lines)
+
+
+def save_csv(path, r):
+    client = r.get("client", {})
+    perf = r.get("performance", {})
+    mtp = r.get("mtp", {})
+    row = {
+        "case_id": r.get("case_id"),
+        "scenario": r.get("scenario"),
+        "status": r.get("status"),
+        "batch": r.get("batch"),
+        "concurrency": r.get("concurrency"),
+        "input": r.get("input_tokens"),
+        "output": r.get("output_tokens"),
+        "e2e_mean_ms": client.get("e2e_ms", {}).get("mean"),
+        "ttft_mean_ms": client.get("ttft_ms", {}).get("mean"),
+        "client_tpot_mean_ms": client.get("tpot_ms", {}).get("mean"),
+        "scheduler_tpot_mean_ms": perf.get(
+            "overall_tpot_observation_normalized_ms", {}
+        ).get("mean"),
+        "e2e_output_tps": client.get("output_tps"),
+        "decode_window_tps": perf.get("global_decode_tps"),
+        "mtp_acceptance": perf.get("mtp_acceptance") if perf else mtp.get("acceptance"),
+    }
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(row))
+        writer.writeheader()
+        writer.writerow(row)

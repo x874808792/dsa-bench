@@ -1,0 +1,325 @@
+"""Three execution workflows; immutable configuration and per-case artifacts."""
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from itertools import product
+from pathlib import Path
+from types import SimpleNamespace
+import httpx
+from .config import endpoints
+from .data import prepare
+from .client import request
+from .metrics import client_summary, snapshot, mtp_delta
+from .trace import summarize_trace
+
+
+def api_headers(c):
+    key = os.getenv(c["api_key_env"], "")
+    return {"Authorization": "Bearer " + key} if key else {}
+
+
+def target(c, rank):
+    role = c["topology"]["mixed"]
+    urls = endpoints(role)
+    return (
+        (urls[0], {"X-data-parallel-rank": str(rank)})
+        if role["routing"] == "header"
+        else (urls[rank], {})
+    )
+
+
+async def plain_case(
+    c, prompts, output, load, case_id, emit, client=None, report_sink=None
+):
+    native = c["scenario"] == "native-apc"
+    rows = []
+    warnings = []
+
+    async def execute(http):
+        async def one(i, warm=False):
+            rank = i // load if native else None
+            url, route = target(c, rank) if native else (c["proxy"]["url"], {})
+            rid = f"{case_id}-" + ("W" if warm else "M") + str(i)
+            r = await request(
+                http,
+                url,
+                c["model"],
+                prompts[i],
+                1 if warm else output,
+                rid,
+                headers={**api_headers(c), **route},
+                salt=case_id + f"-{i}",
+                timeout=c["test"]["timeout"],
+                token_ids=c["metrics"]["token_ids"],
+            )
+            if rank is not None:
+                r["decode_rank"] = rank
+                r["rank_source"] = (
+                    "configured affinity; actual scheduler rank unverified"
+                )
+            return r
+
+        if native:
+            emit(f"[WARMUP] 独立前缀 {len(prompts)} 条")
+            warm = await asyncio.gather(*(one(i, True) for i in range(len(prompts))))
+            if any(r["status"] != "PASSED" for r in warm):
+                return {
+                    "status": "FAILED",
+                    "error": "APC warmup failed",
+                    "warmup": warm,
+                    "requests": [],
+                    "client": client_summary([]),
+                    "warnings": warnings,
+                    "batch_status": "UNAVAILABLE",
+                }
+        before = None
+        mtp_error = None
+        try:
+            before = await snapshot(http, c["metrics"]["mtp_urls"])
+        except Exception as exc:
+            mtp_error = str(exc)
+        sem = asyncio.Semaphore(len(prompts) if native else load)
+        done = 0
+
+        async def measured(i):
+            nonlocal done
+            async with sem:
+                started = time.monotonic()
+                try:
+                    r = await one(i)
+                except asyncio.CancelledError:
+                    rows.append(
+                        {
+                            "request_id": f"{case_id}-M{i}",
+                            "status": "FAILED",
+                            "error": "cancelled / case timeout",
+                            "start": started,
+                            "end": time.monotonic(),
+                        }
+                    )
+                    raise
+                rows.append(r)
+                done += 1
+                emit(
+                    f"[MEASURING] 完成 {done}/{len(prompts)} | 失败 {sum(v['status'] != 'PASSED' for v in rows)}"
+                )
+
+        tasks = [asyncio.create_task(measured(i)) for i in range(len(prompts))]
+        interrupted = None
+        try:
+            async with asyncio.timeout(c["test"]["timeout"]):
+                pending = set(tasks)
+                while pending:
+                    finished, pending = await asyncio.wait(pending, timeout=5)
+                    for task in finished:
+                        task.result()
+                    if pending:
+                        emit(
+                            f"[MEASURING] 完成 {done}/{len(prompts)} | 等待响应/并发槽位 {len(pending)}"
+                        )
+        except TimeoutError:
+            interrupted = "CASE_TIMEOUT"
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if report_sink is not None:
+                report_sink.update(
+                    requests=rows, client=client_summary(rows, c["metrics"]["trim"])
+                )
+        after = None
+        try:
+            after = await snapshot(http, c["metrics"]["mtp_urls"])
+        except Exception as exc:
+            mtp_error = str(exc)
+        mtp = mtp_delta(before, after)
+        if mtp_error:
+            mtp["reason"] = mtp_error
+        valid = (
+            not interrupted
+            and len(rows) == len(prompts)
+            and all(r["status"] == "PASSED" for r in rows)
+        )
+        if interrupted:
+            warnings.append(interrupted)
+        apc = {}
+        if native:
+            counts = [
+                (r.get("usage", {}).get("prompt_tokens_details") or {}).get(
+                    "cached_tokens"
+                )
+                for r in rows
+            ]
+            minimum = max(1, len(prompts[0]) - c["apc"]["max_uncached"])
+            valid_hits = all(
+                type(v) is int and minimum <= v <= len(prompts[0]) for v in counts
+            )
+            apc = {
+                "minimum_cached_tokens": minimum,
+                "observed_cached_tokens": counts,
+                "verified": valid_hits,
+            }
+            if not valid_hits:
+                valid = False
+                warnings.append(
+                    "APC hit telemetry missing or insufficient: this is not a verified Native APC result"
+                )
+        return {
+            "status": "PASSED" if valid else "FAILED",
+            "requests": rows,
+            "client": client_summary(rows, c["metrics"]["trim"]),
+            "mtp": mtp,
+            "warnings": warnings,
+            "apc": apc,
+            "batch_status": "UNAVAILABLE" if native else "NOT_APPLICABLE",
+            "scheduler_reason": "Scheduler step telemetry is not collected by this client workflow; concurrency is not actual BS",
+        }
+
+    if client is not None:
+        return await execute(client)
+    async with httpx.AsyncClient(
+        timeout=c["test"]["timeout"],
+        trust_env=False,
+        limits=httpx.Limits(max_connections=None, max_keepalive_connections=256),
+    ) as http:
+        return await execute(http)
+
+
+async def barrier_case(
+    c, path, input_tokens, output, load, case_id, root, emit, report_sink=None
+):
+    from pd_barrier.runner import run_case
+
+    a = SimpleNamespace(
+        dp_size=c["topology"]["decode"]["dp"],
+        prompts_jsonl=path,
+        tokenizer=None,
+        timeout=c["test"]["timeout"],
+        results=root,
+        token_file=Path(c["barrier"]["token_file"]),
+        api_key=os.getenv(c["api_key_env"], ""),
+        model=c["model"],
+        proxy=c["proxy"]["url"],
+        coordinator=c["barrier"]["url"],
+        window_trim=c["metrics"]["trim"],
+        skip_capacity_insufficient=True,
+        epoch_id=case_id,
+        emit=lambda message, **kwargs: emit(message),
+        quiet_report=True,
+        return_errors=True,
+        report_sink=report_sink,
+    )
+    r = await run_case(a, input_tokens, output, load)
+    r["client"] = client_summary(r.get("requests", []))
+    r["batch_status"] = r.get("performance", {}).get("batch_status", "UNAVAILABLE")
+    return r
+
+
+async def sweep(c, emit, completed):
+    root = Path(c["results"]) / (
+        time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+    )
+    root.mkdir(parents=True)
+    snapshot_config = {k: v for k, v in c.items() if not k.startswith("_")}
+    (root / "config.json").write_text(
+        json.dumps(snapshot_config, ensure_ascii=False, indent=2) + "\n"
+    )
+    (root / "preflight.json").write_text(
+        json.dumps(c.get("_preflight", {}), ensure_ascii=False, indent=2) + "\n"
+    )
+    index = []
+    lb = c["scenario"].endswith("-lb")
+    levels = c["test"]["concurrency" if lb else "batch"]
+    try:
+        for inp, out, level, repeat in product(
+            c["test"]["input"], c["test"]["output"], levels, range(c["test"]["repeat"])
+        ):
+            eid = uuid.uuid4().hex
+            directory = root / eid
+            directory.mkdir()
+            metadata = {
+                "schema_version": 1,
+                "case_id": eid,
+                "scenario": c["scenario"],
+                "model": c["model"],
+                "topology": c["topology"],
+                "data_source": c["data"]["source"],
+                "input_tokens": inp,
+                "output_tokens": out,
+                "concurrency" if lb else "batch": level,
+                "repeat": repeat + 1,
+                "status": "FAILED",
+                "config": snapshot_config,
+                "benchmark_version": "1.0.0",
+            }
+            emit(
+                f"场景: {c['scenario']} | 模型: {c['model']} | {'全局并发' if lb else '每 Rank 目标 BS'}={level} | {c['data']['source']} | Input={inp} Output={out}"
+            )
+            for role, r in c["topology"].items():
+                emit(f"  {role}: DP{r['dp']} TP{r['tp']} PP{r['pp']}（配置声明）")
+            try:
+                count = (
+                    c["test"]["requests"]
+                    if lb
+                    else level
+                    * c["topology"][
+                        "mixed" if c["scenario"] == "native-apc" else "decode"
+                    ]["dp"]
+                )
+                prompts, path, hashes = prepare(c, count, inp, directory)
+                metadata["prompt_sha256"] = hashes
+                metadata["expected_requests"] = count
+                if c["scenario"].endswith("barrier"):
+                    # Reuse runner's directory/epoch contract without exposing legacy CLI/env.
+                    result = await barrier_case(
+                        c, path, inp, out, level, eid, root, emit, report_sink=metadata
+                    )
+                else:
+                    result = await plain_case(
+                        c, prompts, out, level, eid, emit, report_sink=metadata
+                    )
+                metadata.update(result)
+            except (Exception, asyncio.CancelledError) as exc:
+                metadata.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+            finally:
+                if c["trace"]["mode"] != "off":
+                    try:
+                        metadata["kv_trace"] = summarize_trace(
+                            c["trace"]["paths"] or [c["trace"]["directory"]],
+                            case_id=eid,
+                        )
+                    except Exception as exc:
+                        metadata.setdefault("warnings", []).append(
+                            "Trace summary failed: " + str(exc)
+                        )
+                (directory / "summary.json").write_text(
+                    json.dumps(metadata, ensure_ascii=False, indent=2) + "\n"
+                )
+                index.append(
+                    {
+                        "case_id": eid,
+                        "scenario": c["scenario"],
+                        "input": inp,
+                        "output": out,
+                        "load": level,
+                        "status": metadata["status"],
+                        "report": str(directory / "summary.json"),
+                    }
+                )
+                completed(metadata, directory)
+            if metadata["status"] == "FAILED":
+                emit(
+                    "测试失败，停止后续 case；处理错误后重新运行，避免复用未清理的 KV 状态。"
+                )
+                break
+    finally:
+        (root / "index.json").write_text(
+            json.dumps(index, ensure_ascii=False, indent=2) + "\n"
+        )
+    return root, index
