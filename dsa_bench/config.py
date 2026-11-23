@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from urllib.parse import urlparse
 import yaml
+from .trace_modes import trace_scenarios
 
 SCENARIOS = ("native-apc", "mooncake-barrier", "mooncake-lb", "kvaf-barrier", "kvaf-lb")
 FIELDS = {
@@ -236,8 +237,8 @@ def load(path="bench.yaml", overrides=None):
         raise ValueError("length_policy must be exact or truncate")
     if c["data"]["source"] == "jsonl" and not c["data"].get("path"):
         raise ValueError("data.path required for jsonl")
-    if c["trace"]["mode"] not in ("off", "host", "sdk"):
-        raise ValueError("trace.mode must be off/host/sdk")
+    selected = trace_scenarios(c["trace"]["mode"])
+    c["trace"]["mode"] = list(selected) if selected else "off"
     if c["trace"]["mode"] != "off" and not c["scenario"].startswith("kvaf"):
         raise ValueError("KV trace currently supported only by KVAF adapter")
     for section, key in [

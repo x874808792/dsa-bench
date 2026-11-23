@@ -293,6 +293,7 @@ async def sweep(c, emit, completed):
                         metadata["kv_trace"] = summarize_trace(
                             c["trace"]["paths"] or [c["trace"]["directory"]],
                             case_id=eid,
+                            modes=c["trace"]["mode"],
                         )
                     except Exception as exc:
                         metadata.setdefault("warnings", []).append(

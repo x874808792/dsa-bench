@@ -45,8 +45,10 @@ def parser():
             s.add_argument("path", type=Path)
             s.add_argument("--trace-path", action="append", default=[])
         elif name == "install":
-            s.add_argument("--ascend-root", type=Path, required=True)
-            s.add_argument("--connector", choices=["mooncake", "kvaf"], required=True)
+            targets = s.add_mutually_exclusive_group(required=True)
+            targets.add_argument("--ascend-root", type=Path)
+            targets.add_argument("--kvaf-root", type=Path)
+            s.add_argument("--connector", choices=["mooncake", "kvaf"])
             s.add_argument("--check", action="store_true")
             s.add_argument("--restore", action="store_true")
     return p
@@ -68,7 +70,20 @@ def main(argv=None):
         if a.command == "install":
             from .install import install
 
-            print(install(a.ascend_root, a.connector, restore=a.restore, check=a.check))
+            if a.kvaf_root:
+                from .install_kvaf import install_kvaf
+
+                if a.connector:
+                    raise ValueError("--connector applies only to --ascend-root")
+                print(install_kvaf(a.kvaf_root, restore=a.restore, check=a.check))
+            else:
+                if not a.connector:
+                    raise ValueError("--ascend-root requires --connector")
+                print(
+                    install(
+                        a.ascend_root, a.connector, restore=a.restore, check=a.check
+                    )
+                )
             return 0
         if a.command == "report":
             from .trace import summarize_trace
@@ -83,7 +98,9 @@ def main(argv=None):
                 r = json.loads(path.read_text())
                 if a.trace_path:
                     r["kv_trace"] = summarize_trace(
-                        a.trace_path, case_id=r.get("case_id")
+                        a.trace_path,
+                        case_id=r.get("case_id"),
+                        modes=r.get("config", {}).get("trace", {}).get("mode"),
                     )
                 reports.append(r)
                 if not a.json:

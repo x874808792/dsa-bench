@@ -1,4 +1,4 @@
-"""Off by default host spans; SDK mode reuses native raw READ profiling."""
+"""Opt-in scenario traces; original SDK success and failure contracts are preserved."""
 
 import atexit
 import functools
@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 from .kvaf_support import config, snapshot_path
+from dsa_bench.trace_modes import trace_scenarios
 
 _local = threading.local()
 
@@ -29,6 +30,7 @@ class Sink:
     def emit(self, row):
         row = dict(row, role=self.role, session_id=self.session_id)
         row.setdefault("rank", self.rank)
+        row.setdefault("clock", f"{os.uname().nodename}:{os.getpid()}")
         try:
             self.queue.put_nowait(row)
         except queue.Full:
@@ -96,9 +98,8 @@ def attach_receiver(receiver, rank):
     if not c:
         return
     mode = c.get("kv_trace", "off")
-    if mode not in ("off", "host", "sdk"):
-        raise ValueError("kv_trace must be off/host/sdk")
-    sink = Sink(c["trace_dir"], "D", rank) if mode != "off" else None
+    selected = trace_scenarios(mode)
+    sink = Sink(c["trace_dir"], "D", rank) if selected else None
     last_snapshot = None
 
     def publish():
@@ -137,10 +138,17 @@ def attach_receiver(receiver, rank):
         publish()
     if sink is None:
         return
+    pending = {}
+    completed = set()
     original = receiver._pull
 
-    def pull(job, message):
-        _local.context = dict(
+    def pull(job, message, **kwargs):
+        scenario = "pd-main-store" if message["path"] == "cpu" else "pd-npu-receive"
+        if scenario not in selected:
+            return original(job, message, **kwargs)
+        ready = message["ready"]
+        context = dict(
+            scenario=scenario,
             request_id=job.request_id,
             generation=job.generation,
             layer=job.layer,
@@ -150,41 +158,79 @@ def attach_receiver(receiver, rank):
             member=job.member,
             path=message["path"],
             batch=message["batch"],
-            sequence=message["ready"].sequence,
-            mr_id=message["ready"].mr_id,
+            sequence=ready.sequence,
+            mr_id=ready.mr_id,
             rank=rank,
         )
+        if scenario == "pd-main-store":
+            context.update(
+                {
+                    name: getattr(ready.source, name)
+                    for name in ("source_id", "region_id", "region_epoch")
+                }
+            )
+        key = tuple(context.values())
+        if key in completed:
+            return original(job, message, **kwargs)
+        previous = getattr(_local, "context", {})
+        _local.context = context
         start = time.monotonic_ns()
-        status = "ok"
+        first = pending.setdefault(key, start)
+        status = "error"
         try:
-            result = original(job, message)
-            if (
-                result is True
-                and job.transfers
-                and hasattr(job.transfers[-1], "segments")
-            ):
+            result = original(job, message, **kwargs)
+            status = (
+                "ok"
+                if result is True
+                or kwargs.get("submit_only")
+                and not isinstance(result, dict)
+                else "error"
+            )
+            if result is True and key not in completed:
+                transfer = kwargs.get("transfer")
+                if transfer is None:
+                    transfer = next(
+                        (
+                            t
+                            for t in reversed(job.transfers)
+                            if getattr(t, "ready", None) is ready
+                        ),
+                        None,
+                    )
+                if transfer is not None and hasattr(transfer, "segments"):
+                    sink.emit(
+                        dict(
+                            event="PULL_BYTES",
+                            bytes=sum(transfer.segments.lengths),
+                            status="ok",
+                            **context,
+                        )
+                    )
                 sink.emit(
                     dict(
-                        event="PULL_BYTES",
-                        bytes=sum(job.transfers[-1].segments.lengths),
-                        **_local.context,
+                        event="CPU_PULL_TOTAL"
+                        if scenario == "pd-main-store"
+                        else "PULL_TOTAL",
+                        start_ns=first,
+                        end_ns=time.monotonic_ns(),
+                        status="ok",
+                        **context,
                     )
                 )
+                completed.add(key)
+                pending.pop(key, None)
             return result
-        except BaseException:
-            status = "error"
-            raise
         finally:
             sink.emit(
                 dict(
-                    event="PULL_TOTAL",
-                    status=status,
+                    event="PULL_CALL",
                     start_ns=start,
                     end_ns=time.monotonic_ns(),
-                    **_local.context,
+                    status=status,
+                    **context,
                 )
             )
-            _local.context = {}
+            _local.context = previous
 
     receiver._pull = pull
     for name in (
@@ -195,58 +241,82 @@ def attach_receiver(receiver, rank):
         "wait_compute",
     ):
         wrap(receiver.runtime, name, sink, name.upper())
-    wrap(receiver, "_plan", sink, "PLAN_HOST")
-    publication = receiver._maybe_publish
+    if "pd-main-store" in selected:
+        wrap(receiver, "_finish_cpu_pull", sink, "CPU_FINISH_PUBLISH")
+    if "pd-npu-receive" in selected:
+        native = receiver.runtime.batch_get_raw_addr
 
-    def publish_request(request):
-        before = request["published"]
-        start = time.monotonic_ns()
-        result = publication(request)
-        if request["published"] and not before:
-            sink.emit(
-                dict(
-                    event="REQUEST_KV_READY",
-                    request_id=request["id"],
-                    generation=request["seed"].generation,
-                    rank=rank,
-                    start_ns=start,
-                    end_ns=time.monotonic_ns(),
-                )
-            )
-        return result
-
-    receiver._maybe_publish = publish_request
-    wrap(receiver, "_cpu_pull", sink, "CPU_PULL_TOTAL")
-    from vllm_ascend.distributed.kv_transfer.kvaf.pd.transfer import CpuPullTransfer
-
-    wrap(CpuPullTransfer, "publish", sink, "DDR_DIRECTORY_PUBLISH")
-    native = receiver.runtime.batch_get_raw_addr
-
-    def raw(*a, **kw):
-        if mode == "sdk":
+        def raw(*a, **kw):
             kw["profile"] = True
-        start = time.monotonic_ns()
-        result = native(*a, **kw)
-        sink.emit(
-            dict(
-                event="NPU_PULL",
-                start_ns=start,
-                end_ns=time.monotonic_ns(),
-                profile=result.get("profile"),
-                **getattr(_local, "context", {}),
-            )
-        )
-        # Existing connector compares the entire completion dict. Keep its
-        # exact success contract, retaining profile in the trace separately.
-        return {k: v for k, v in result.items() if k == "state" or k == "sequence"}
+            start = time.monotonic_ns()
+            status, profile = "error", None
+            try:
+                result = native(*a, **kw)
+                profile = result.get("profile")
+                status = "ok"
+                # Preserve the connector's exact completion-dictionary contract.
+                return {k: v for k, v in result.items() if k in ("state", "sequence")}
+            finally:
+                sink.emit(
+                    dict(
+                        event="NPU_PULL",
+                        scenario="pd-npu-receive",
+                        start_ns=start,
+                        end_ns=time.monotonic_ns(),
+                        status=status,
+                        profile=profile,
+                        **{
+                            k: v
+                            for k, v in getattr(_local, "context", {}).items()
+                            if k != "scenario"
+                        },
+                    )
+                )
 
-    receiver.runtime.batch_get_raw_addr = raw
+        receiver.runtime.batch_get_raw_addr = raw
+    if set(selected).intersection(("pd-main-store", "pd-npu-receive")) and hasattr(
+        receiver, "_maybe_publish"
+    ):
+        publication = receiver._maybe_publish
+
+        def publish_request(request):
+            before = request["published"]
+            start = time.monotonic_ns()
+            result = publication(request)
+            if request["published"] and not before:
+                sink.emit(
+                    dict(
+                        event="REQUEST_KV_READY",
+                        request_id=request["id"],
+                        generation=request["seed"].generation,
+                        rank=rank,
+                        start_ns=start,
+                        end_ns=time.monotonic_ns(),
+                        status="ok",
+                    )
+                )
+            return result
+
+        receiver._maybe_publish = publish_request
+    decode = None
+    if "decode-main-read" in selected:
+        from .decode_trace import attach_decode
+
+        decode = attach_decode(receiver, sink, rank)
     release = receiver.release
 
     def drained(*a, **kw):
+        if decode is not None:
+            decode.drain(wait=True)
         was_active = bool(receiver.requests)
         result = release(*a, **kw)
         if was_active and not receiver.requests:
+            for key in pending:
+                sink.emit(
+                    dict(event="TRACE_INCOMPLETE", scenario=key[0], status="error")
+                )
+            pending.clear()
+            completed.clear()
             sink.emit(dict(event="TRACE_CHECKPOINT", dropped=sink.dropped, rank=rank))
             sink.flush()
         return result
@@ -256,7 +326,9 @@ def attach_receiver(receiver, rank):
 
 def attach_sender(sender, rank):
     c = config()
-    if not c or c.get("kv_trace", "off") == "off":
+    if not c or not set(trace_scenarios(c.get("kv_trace", "off"))).intersection(
+        ("pd-main-store", "pd-npu-receive")
+    ):
         return
     sink = Sink(c["trace_dir"], "P", rank)
     original = sender.executor.submit

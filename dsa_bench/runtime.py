@@ -7,6 +7,7 @@ import os
 import secrets
 from pathlib import Path
 from .config import load, endpoints
+from .trace_modes import trace_scenarios
 
 
 def deployment_path(c):
@@ -33,6 +34,13 @@ def prepare(c):
         "routes": {k: endpoints(v) for k, v in c["topology"].items()},
         "config_digest": digest(c),
     }
+    enabled = "pd-main-store" in trace_scenarios(c["trace"]["mode"])
+    (root / "k-trace.env").write_text(
+        "# Source on each K node BEFORE starting the KVAF CPU service.\n"
+        f"export KVAF_CPU_PULL_PROFILE={int(enabled)}\n"
+        "export KVAF_CPU_PULL_PROFILE_EACH=1\n"
+        "export KVAF_CPU_PULL_PROFILE_WARMUP=0\n"
+    )
     path.write_text(json.dumps(data, indent=2) + "\n")
     path.chmod(0o600)
     return path
@@ -82,6 +90,11 @@ def configure(vllm_config):
     if not path:
         return
     c, runtime = service_config(path)
+    if "decode-main-read" in trace_scenarios(runtime["kv_trace"]):
+        if not getattr(vllm_config.model_config, "enforce_eager", False):
+            raise ValueError(
+                "decode-main-read trace requires --enforce-eager; graph replay is not supported"
+            )
     if not c["scenario"].endswith("barrier"):
         return
     kv = vllm_config.kv_transfer_config

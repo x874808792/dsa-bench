@@ -1,40 +1,141 @@
-# dsa-bench
+# dsa-bench：昇腾推理与 KV 传输性能测试
 
-一个入口、一份 YAML，测试昇腾 vLLM 的 PD 混部 Native APC，以及 Mooncake/KVAF 的 PD 分离 barrier 和 load balance。
+本工具用于测试 vLLM-Ascend 的推理性能：既可以测试 Prefill 和 Decode 在一起运行的服务，也可以测试二者分别部署的服务；使用 KVAF 时，还可以分阶段观察 KV cache 的传输耗时。
 
-本仓库整合原 `native_apc_package`、`native_apc_pd_barrier_phase1/phase2`、`native_apc_pd_barrier_kvaf`。旧目录保存在 Git 历史；不再运行其中的 `.env`/脚本入口。`pd_barrier` Python 包名保留，用于兼容已有服务端 hook。
+## 目录
 
-**验证范围：CPU 单元测试、模拟 HTTP/SSE 后端、调度/容量/传输协议契约。当前版本没有在此开发环境执行昇腾实机性能测试。升级后先运行 BS1 smoke test，再运行正式 sweep。**
+1. [先认识术语和机器分工](#terms)
+2. [选择测试场景及理解实现原理](#scenarios)
+3. [安装 benchmark](#install)
+4. [benchmark 会修改 vLLM 和 KVAF 的什么代码](#patches)
+5. [配置文件怎么填写](#config)
+6. [部署和测试：PD 混部 Native APC](#native)
+7. [部署和测试：PD 分离 Load Balance](#lb)
+8. [部署和测试：PD 分离 Barrier](#barrier)
+9. [开启、收集和分析 KV trace](#trace)
+10. [推理性能指标：含义、采集和比较方法](#metrics)
+11. [KV trace 指标字典](#trace-metrics)
+12. [结果文件、状态和常见问题](#results)
+13. [停止服务、关闭采集和卸载补丁](#restore)
+14. [完整配置项参考](#reference)
+15. [适配范围、测试与代码位置](#compatibility)
 
-## 1. 选择场景
+**第一次使用建议：先选一个场景，按该章节跑通 8Ki 输入、128 输出的小测试，再增加输入长度和负载。** 当前代码通过 CPU 自动化测试，但尚未在本开发环境完成 A5/K5 实机验收；文档中的命令不是实测性能承诺。
 
-| scenario | 部署与流程 | 负载参数 | 服务端要求 |
+<a id="terms"></a>
+## 1. 先认识术语和机器分工
+
+### 1.1 推理和 KV 存在哪里
+
+| 名词 | 在本工具中的意思 |
+|---|---|
+| Prefill / P | 处理输入提示词、生成初始 KV cache 的阶段；P 节点专门承担这部分工作 |
+| Decode / D | 在已有上下文上持续生成输出 token 的阶段；D 节点承担这部分工作 |
+| Token | 模型处理文本的基本单位；输入长度、输出长度都按 token 数计算，不按汉字数计算 |
+| KV cache / KV | 模型为已处理 token 保存的中间数据；复用它可以避免重复计算历史上下文 |
+| HBM | NPU 上的高带宽内存 |
+| DDR 池 / K 节点 | KVAF 使用的鲲鹏 CPU 内存池；K 节点接收和保存卸载的主 KV |
+| 主 KV | 本项目 KVAF 路径中进入 DDR 池、Decode 时按需回读的数据 |
+| PD NPU 接收路径 | P HBM 到 D HBM 的接收路径，承载框架交给该路径的 KV 数据；与主 KV 入 DDR 池分开统计 |
+| PD 混部 | 同一组推理实例同时承担 Prefill 和 Decode |
+| PD 分离 | P、D 使用不同的推理实例，通过 Connector 传递 KV 或其位置描述 |
+| Connector | vLLM 中负责衔接 KV 发送与接收的组件；本工具支持 MooncakeConnectorV1 和 KVAF 的 PDKVoffloadConnector |
+
+KVAF 的三条观察路径是：**P HBM → K DDR 入库、P HBM → D HBM 接收、K DDR → D Decode 回读**。它们对应三个 trace 选项，不是三个不同的推理服务。
+
+### 1.2 请求、并行和测试负载
+
+| 名词 | 含义与例子 |
+|---|---|
+| DP / DP Rank | 数据并行及其编号；DP8 表示 8 个处理请求的并行实例，Rank 通常为 0～7 |
+| TP | 张量并行；TP8 表示一个模型实例的计算分布在 8 张卡上。DP Rank 不总等于一张卡 |
+| PP | 流水线并行。本工具当前 barrier 适配要求 TP=PP=1 |
+| BS / batch | 本工具 APC/barrier 配置中的 `batch` 是**每个 D 或混部 Rank 的目标请求数**。DP8、batch=2 对应总共 16 条请求；TP1 时才可近似称为“每卡 BS2” |
+| concurrency | LB 场景的**全局在途请求上限**。DP8、concurrency=16 不保证每个 Rank 都有 2 条请求 |
+| requests | LB 一个测试组合要发送的总请求数；例如 concurrency=16、requests=256，保持最多 16 条在途，完成后补充新请求 |
+| case | 一组确定的输入长度、输出长度、负载和重复编号，例如 8Ki/1Ki、batch=2、第 1 次 |
+| sweep | 扫描多组参数。input、output、batch/concurrency 中的取值组合分别运行，不是一起压测 |
+| warmup | 正式测量前的准备请求。本工具 Native APC 专门发送输出长度为 1 的请求来建立前缀缓存 |
+| replay | 再次发送 warmup 中的输入，尝试复用刚建立的缓存，不是回放网络抓包 |
+| smoke test | 小规模试运行，用于确认部署、路由和结果能正常工作 |
+
+### 1.3 benchmark 自己增加的组件
+
+| 名词 | 为什么需要 |
+|---|---|
+| proxy | PD 分离的请求入口。客户端只访问它，由它选择 P/D 并完成对应 Connector 的 HTTP 握手；不等于 KV 数据必须经它转发 |
+| LB / Load Balance | 负载均衡。内置 proxy 用自己观察到的在途请求数选择实例；不是按 NPU 利用率选择 |
+| barrier / 屏障 | 暂时不让目标请求进入 Decode，等本轮各 D 的 KV 全部就绪后再统一放行 |
+| coordinator | barrier 的协调服务，记录本轮目标请求、就绪状态和放行状态；只有 barrier 场景需要 |
+| epoch | coordinator 中的一轮屏障实验。当前一次只运行一轮，避免混入另一轮请求 |
+| KV Ready | 框架确认对应请求的 KV 已经可用；“请求已发送”或“某一层已收到”不等于整个请求 KV Ready |
+| Scheduler | vLLM 调度器，决定每一步哪些请求进入计算。barrier 在这里控制放行并采集实际调度数据 |
+| hook / observer | benchmark 安装的小入口及运行时观察代码，分别用于加载功能、记录方法调用和事件 |
+| session | 一次部署的标识，由 `prepare` 保存。用于区分采集文件；不等于一次 case，重复 prepare 不会自动换 session |
+| trace | 为分析耗时而记录的事件。它会增加开销，正式基线应先使用 off |
+
+<a id="scenarios"></a>
+## 2. 选择测试场景及理解实现原理
+
+| 你要回答的问题 | `scenario` | 负载参数 | benchmark 附加服务 |
 |---|---|---|---|
-| `native-apc` | PD 混部；独立前缀 1-token warmup，再同 Rank 回放，验证缓存命中 | `batch`：每 Rank 目标请求数 | 启用 APC，返回 cached_tokens；端点亲和或已验证 Rank header |
-| `mooncake-barrier` | P Prefill → D 完整 KV Ready → 全局释放 → Decode | `batch`：每 D Rank 目标请求数 | MooncakeConnectorV1、barrier Scheduler hook |
-| `mooncake-lb` | proxy 独立选择 P/D，P 完成 Prefill 后将原生 KV metadata 交给 D | `concurrency`、`requests` | Mooncake 原生 PD 协议；不需要 barrier hook |
-| `kvaf-barrier` | 保留 D-first rendezvous、generation 校验；D KV Ready 后全局释放 | `batch` | PDKVoffloadConnector、Scheduler 与 KVAF observer hook |
-| `kvaf-lb` | 按在途请求数选择 Pᵢ/Dᵢ 配对，D-first 原生握手后执行 | `concurrency`、`requests` | 配对池 PDKVoffloadConnector；trace 开启时需要 observer hook |
+| 混部服务在前缀缓存已建立时，输出性能怎样？ | `native-apc` | `batch` | 无 |
+| Mooncake PD 分离按业务流量运行时，整体性能怎样？ | `mooncake-lb` | `concurrency`、`requests` | proxy |
+| KVAF PD 分离按业务流量运行时，整体性能怎样？ | `kvaf-lb` | `concurrency`、`requests` | proxy |
+| Mooncake 在所有请求 KV 就绪后，集中 Decode 的性能怎样？ | `mooncake-barrier` | `batch` | proxy + coordinator |
+| KVAF 在所有请求 KV 就绪后，集中 Decode 的性能怎样？ | `kvaf-barrier` | `batch` | proxy + coordinator |
 
-- Native APC 并发回放不保证设备同时开始；缓存命中通过 usage 验证。没有 Scheduler 事件时，实际 BS 是 `UNAVAILABLE`。
-- Barrier 保证释放前不调度目标 Decode；不保证所有设备同一时刻开始。测量窗口内 BS 未持续达标仍保留结果，标注 `TARGET_NOT_MET`。
-- LB 的并发是**全局在途请求上限**，不是每 Rank BS。完成一个请求后补充下一个，直到 requests 用完。`requests=concurrency` 即单波请求。
-- KVAF LB 当前是**配对池负载均衡**，不宣称 P/D 完全独立调度。P/D DP 数相等。
-- 内置 proxy 的负载依据是本进程观察到的在途请求数，不是 NPU 利用率，也不知道绕过此 proxy 的流量。只运行一个 proxy worker。
+### 2.1 Native APC：先缓存输入，再测输出
 
-## 2. 安装
+APC 是 Automatic Prefix Caching，即自动前缀缓存。benchmark 为不同请求准备独立输入，先在各 Rank 上发送输出 1 token 的 warmup，再把同样的输入发送到原 Rank，要求复用前缀缓存。不同请求使用不同 cache_salt，warmup 和对应 replay 使用相同 salt。
 
-Python >= 3.11。运行测试的机器不必安装 torch、NPU 驱动或 vLLM。基础客户端只依赖 httpx 和 PyYAML。
+正式请求通过响应 usage 中的 cached_tokens 校验缓存命中。默认允许最多 512 个未缓存输入 token，不是要求绝对零 Prefill。缓存被驱逐、路由换到另一 Rank、服务未返回缓存信息，都可能导致验证失败。
+
+此场景减小长输入 Prefill 对测量的影响，但**客户端并发发送不保证设备同时开始 Decode**。它不安装通用服务端调度采集器，因此没有实际 BS 或精确 Scheduler Decode TPS 时会显示 N/A。
+
+### 2.2 Load Balance：持续补充请求，观察业务式负载
+
+不做 APC warmup。benchmark 最多同时保持 `concurrency` 条请求，每完成一条就补充一条，直到发送完 `requests`。请求经历排队、Prefill、KV 交接和 Decode，客户端指标覆盖这些真实流程。
+
+- **Mooncake LB**：proxy 分别选择 P 和 D；P 完成 Prefill 后，把原生 KV 传输描述交给 D。
+- **KVAF LB**：P0/D0、P1/D1 等构成配对池，选择在途请求较少的一对。先联系 D 建立接收关系，再走 P/D 原生回调握手，这就是代码中的 D-first。
+
+KVAF 当前要求 P/D DP 数相等，不是 P/D 任意独立调度。proxy 只知道经过自身的流量，因此只启动一个 proxy worker，并避免混入绕过它的压测流量。
+
+### 2.3 Barrier：KV 到齐后统一放行 Decode
+
+benchmark 先检查 D 的容量是否允许目标 batch，然后向各 P/D 发送本轮请求。D 可以接收和准备 KV，但 Scheduler 暂时扣住目标 Decode 请求。所有目标请求就绪后，coordinator 发出放行信号，再测量 Decode 阶段。
+
+这样可以减少“有的请求还在 Prefill、另一些已开始 Decode”造成的干扰。放行是控制层面的统一放行，**不是所有 NPU 在同一纳秒开始执行**。是否达到目标 BS，要看 Scheduler 的实际记录。
+
+Mooncake 和 KVAF 共用屏障思路，但传输握手不同：KVAF 保留 D-first、实例 generation 校验，并额外检查 DDR 槽位和接收槽位。generation 是区分服务实例生命周期的标识，防止重启后误用旧实例的数据。
+
+当前 barrier 要求 P/D DP 数相等，TP=PP=PCP=DCP=1；PCP/DCP 是 Prefill/Decode 上下文并行。**P 使用 TP8 的部署不能直接使用当前 barrier 适配。**
+
+<a id="install"></a>
+## 3. 安装 benchmark
+
+### 3.1 哪台机器需要安装
+
+| 位置 | 安装用途 |
+|---|---|
+| 测试客户端 | 发送请求、生成输入、生成报告；不需要 torch、NPU 驱动或 vLLM |
+| proxy/coordinator 所在机器 | 启动 benchmark 附加服务，可以和测试客户端在一起 |
+| P/D 的 vLLM Python 环境 | barrier 或 KVAF trace 加载 hook 时需要；必须装在实际启动 vLLM 的容器/虚拟环境里 |
+| K 侧构建环境 | 仅安装主 KV 入库的 C++ 采集补丁时需要；随后使用原 KVAF 构建、部署流程 |
+
+需要 Python 3.11 或以上。以下为本次可测试分支：
 
 ```bash
-git clone -b refactor/unified-benchmark https://github.com/x874808792/dsa-bench.git
+git clone -b codex/kv-trace-scenarios-guide https://github.com/x874808792/dsa-bench.git
 cd dsa-bench
 python3 -m pip install -e '.[services,data]'
+dsa-bench --help
 ```
 
-- `[services]`：本机启动 proxy/coordinator 时需要 FastAPI、uvicorn。
-- `[data]`：生成合成 token IDs 或对文本 JSONL 分词时需要 transformers。只读取 token-ID JSONL 时可省略。
-- P/D 服务端在**实际启动 vLLM 的 Python 环境**安装同一版本。已有 `native-apc-pd-barrier` 分发包时，先停服务，再卸载旧分发包，避免两个 distribution 同时拥有 `pd_barrier`：
+`services` 安装 proxy/coordinator 依赖；`data` 安装 tokenizer 依赖。只读 token-ID JSONL、且不在本机运行服务时，可以只执行 `python3 -m pip install -e .`。P/D 加载 hook 通常也只需要基础安装。
+
+已有旧 `native-apc-pd-barrier` 包时，先停止相关服务，再卸载旧包，避免与本包同时提供 `pd_barrier`：
 
 ```bash
 python3 -m pip uninstall native-apc-pd-barrier
@@ -42,53 +143,96 @@ python3 -m pip install -e .
 python3 -c 'import dsa_bench,pd_barrier; print(dsa_bench.__file__); print(pd_barrier.__file__)'
 ```
 
-本工具不启动、修改或清理 KVAF CPU server、vLLM/NPU 进程。继续使用你的 launcher 和原生 KVAF 部署脚本。
+最后一条命令打印的路径应指向本次安装目录。所有参与 hook 的 P/D 环境使用同一版本 benchmark。
 
-## 3. 一份配置
+**benchmark 不负责安装模型、搭建原生 KVAF/Mooncake、选择空闲卡或生成完整 vLLM serve 参数。** 先保留已经跑通的原生服务启动脚本，下文只给出接入 benchmark 需要增加的步骤。
+
+<a id="patches"></a>
+## 4. benchmark 会修改 vLLM 和 KVAF 的什么代码
+
+这里的“插拔式”指：从 benchmark 安装补丁到现有源码，可以检查和卸载，**不要求切换 vLLM/KVAF 到专门的 benchmark 分支**。它不等于运行中的进程可以热加载、热卸载。
+
+### 4.1 vLLM-Ascend：两处入口，功能在 benchmark 包中
+
+| 文件 | 安装内容 | 实际效果 |
+|---|---|---|
+| `vllm_ascend/platform.py` | 在 `_setup_worker_and_scheduler` 插入配置入口 | barrier 时选择适配的 Scheduler；启用 Decode trace 时检查 eager 配置 |
+| `vllm_ascend/distributed/kv_transfer/kvaf/pd/connector.py` | 在 `bind_pd_backend` 插入 observer 入口，仅 KVAF 安装 | 记录 P/D 事件、容量信息，并在需要时包装 KVAF 调用 |
+
+没有直接修改 vLLM Core 源码；barrier 在运行时选择 benchmark 提供的 Scheduler 适配类。KVAF observer 包装现有方法，不替换整个 PDKVWorker。Decode trace 使用事件计时，不修改 Decode READ 算子实现。
+
+安装命令在 P/D 实际使用的源码目录执行：
+
+```bash
+dsa-bench install --ascend-root /path/to/vllm-ascend --connector kvaf --check
+dsa-bench install --ascend-root /path/to/vllm-ascend --connector kvaf
+```
+
+Mooncake barrier 改为 `--connector mooncake`，只接入 platform；D 必需。Native APC 和 Mooncake LB 不需要这些补丁。KVAF LB 在 trace=off 时也可以使用原生服务。
+
+`--check` 显示待修改内容而不写文件；安装会保存备份及 `.dsa-bench-install.json`。入口只有在启动环境设置 `DSA_BENCH_CONFIG` 时才加载。Python 源码安装后要重启 P/D。
+
+### 4.2 KVAF：只补充 K 侧日志的关联标识
+
+仅 `pd-main-store` 的 K 侧统计需要此补丁：
+
+| 文件 | 修改 |
+|---|---|
+| `runtime/src/cpu_pull_urma.cc` | 原 `CPU_PULL_PROFILE` 日志增加 region_id、region_epoch、source_id、sequence |
+| `runtime/src/remote_pull_service.cc` | READ 工作线程执行前设置当前任务关联上下文 |
+| 新增 `runtime/src/cpu_pull_trace_context.h` | 保存线程独立的上下文，退出作用域时恢复 |
+
+沿用 KVAF 已有的 build/post/CQ/total 计时，不改变传输协议、wire ABI 或 READ 算法。新增标识用于把 K 的日志对应到 D 的请求、层和片段。
+
+```bash
+dsa-bench install --kvaf-root /path/to/KVAF-Devlop --check
+dsa-bench install --kvaf-root /path/to/KVAF-Devlop
+```
+
+安装器先在临时目录验证补丁，再写回这三个文件。重复执行不会重复打补丁；原文件内容保存在 `.dsa-bench-kvaf-install.json`，请保留。需要本机有 `git` 命令，但不要求特定分支名。
+
+**安装后按原流程重新编译、部署并重启 K CPU 服务，运行的二进制才会包含新增日志。** 例如已有正确配置的 CPU 构建目录时可用 `cmake --build /path/to/existing-cpu-build -j8`；这不是从零配置 KVAF 的完整编译命令。
+
+如果以前手动应用过 ZIP 内 KVAF 补丁，安装器不会擅自认领来源不明的修改。先核对并恢复这三个文件到补丁前状态，再交给安装器管理；不要覆盖你自己的其它修改。
+
+<a id="config"></a>
+## 5. 配置文件怎么填写
+
+### 5.1 创建配置，不从空文件开始
 
 ```bash
 dsa-bench init --scenario kvaf-barrier --config bench.yaml
 ```
 
-默认初始化 P=141.62.38.12、D=141.62.38.24、DP8/TP1、每 Rank HTTP 8300～8307。修改为你的实际部署即可。
+把 `kvaf-barrier` 换成所选场景即可。生成的 IP、DP8 和模型路径只是示例，必须改成实际值。
+
+建议每个场景使用独立目录，例如 `runs/native/bench.yaml`、`runs/kvaf-lb/bench.yaml`。本工具的 `.bench` 状态目录位于 YAML 所在目录；不要把多个独立部署的 YAML 放在同一个目录里共用状态。
+
+下文示例假设 P=`141.62.38.12`、D=`141.62.38.24`，proxy/coordinator 在 D。地址仅为例子；可先用 P/D 各 DP2 跑通，再改 DP8/16。
+
+### 5.2 分清“每 Rank 一个端口”和“单端口管理多个 Rank”
+
+每 Rank 一个 API 端口：
 
 ```yaml
-version: 1
-scenario: kvaf-barrier
-model: glm
-tokenizer: /home/models/glm5-mtp-4l
-
 topology:
-  prefill: {host: 141.62.38.12, port: 8300, dp: 8, tp: 1}
-  decode: {host: 141.62.38.24, port: 8300, dp: 8, tp: 1}
-proxy:
-  url: http://141.62.38.24:1999
-barrier:
-  url: http://141.62.38.24:1998
-data:
-  source: synthetic
-test:
-  input: [8192]
-  output: [1024]
-  batch: [1, 2, 4]
-trace:
-  mode: off
+  prefill: {host: 141.62.38.12, port: 8300, dp: 2, tp: 1}
+  decode: {host: 141.62.38.24, port: 8300, dp: 2, tp: 1}
 ```
 
-`host + port + dp` 仅代表每 Rank 一个独立 API 端口，展开为 port+i。跨机器或不连续端口改用：
+表示 P/D 各有 `8300`、`8301` 两个接口。只修改 `dp: 2` 不会自动启动第二个 vLLM 服务。跨机器或端口不连续，填写实际地址列表：
 
 ```yaml
 topology:
   decode:
-    urls: [http://141.62.38.24:8300, http://141.62.38.24:8301]
+    urls: [http://141.62.38.24:8300, http://141.62.38.12:8400]
     dp: 2
     tp: 1
 ```
 
-单个 HTTP 服务内部管理 DP 的混部部署：
+Native APC 也支持单个 API 端口内部管理多个 DP Rank：
 
 ```yaml
-scenario: native-apc
 topology:
   mixed:
     url: http://141.62.38.24:9000
@@ -97,23 +241,511 @@ topology:
     routing: header
 ```
 
-`header` 表示向该端点发送 `X-data-parallel-rank`。必须确保目标分支支持并遵守此 header；健康检查不能证明亲和性。正式请求必须通过缓存命中校验。若每 Rank 独立 HTTP 端点，使用 `urls` 或 `host/port/dp`，无需 header。
+这会发送 `X-data-parallel-rank`，要求你的服务版本确实支持按此 header 路由。HTTP 健康不证明路由正确；正式请求还要通过缓存命中验证。PD 分离当前要求每 Rank 独立端点。
 
-切换到 LB 时，删除 `test.batch`，改为：
+### 5.3 输入与负载
+
+APC/barrier：
+
+```yaml
+test:
+  input: [8192, 16384]
+  output: [1024]
+  batch: [1, 2]
+  repeat: 1
+  timeout: 600
+```
+
+上述配置共运行 4 个 case。LB 用下面这段**替换** `test`，不能保留 `batch`：
 
 ```yaml
 test:
   input: [8192]
   output: [1024]
-  concurrency: [8, 16, 32]
+  concurrency: [8, 16]
   requests: 256
+  timeout: 600
 ```
 
-切换 scenario 不会把运行中的 Mooncake 变成 KVAF，也不会自动切换已经启动的 proxy。应更换部署配置并重启受影响服务。
+`timeout` 单位是秒，作用于请求和测试阶段等整体时限，不是两个 token 之间的时限。128Ki 输入是 131072 tokens；服务的 max_model_len 要容纳输入、输出及相关实现余量。YAML 中声明容量不会改变 vLLM 启动参数。
 
-### 配置项参考
+### 5.4 合成输入和自己的数据集
 
-所有路径相对 **bench.yaml 所在目录**，不是当前工作目录。未知字段、错误类型、冲突的负载参数直接报错。CLI 覆盖只影响本轮，不写回 YAML。
+默认 `data.source: synthetic`，需设置本地 `tokenizer` 路径。工具生成精确长度、不同前缀的 token-ID 输入；例如 DP8、batch 最大 32，需要 256 条输入。合成随机 token 用于控制长度，不代表真实语义或业务 MTP 接受率。
+
+使用已有数据：
+
+```yaml
+data:
+  source: jsonl
+  path: prompts/128k.jsonl
+  length_policy: exact
+```
+
+每行可以是 `{"prompt_token_ids": [123, 456, 789]}`，也可以是 `{"prompt": "输入文本"}`。上面的短数组只演示格式，实际长度必须匹配 `test.input`。文本需要 tokenizer，分词后直接发送 token IDs，不额外套聊天模板。
+
+`exact` 要求长度相等；`truncate` 允许截短长输入，但不补齐短输入。当前还要求不同请求的首 token ID 不同，以保守地排除共享完整前缀 block。许多真实文本数据有相同开头，会被明确拒绝，不会被偷偷改写。
+
+所有相对路径都相对 **bench.yaml 所在目录**。API 地址使用不带 `/v1` 的 base URL。服务端鉴权通过 `api_key_env` 指定的环境变量读取，默认 `OPENAI_API_KEY`。
+
+<a id="native"></a>
+## 6. 部署和测试：PD 混部 Native APC
+
+**适用：已经能正常推理的混部服务，希望尽量排除长输入 Prefill 干扰。**
+
+1. 按原脚本启动混部 vLLM，启用 `--enable-prefix-caching --enable-prompt-tokens-details`。确保服务支持缓存 token 信息，以及所选的 Rank 路由方式。
+2. 在测试客户端创建、修改配置：
+
+```bash
+mkdir -p runs/native
+dsa-bench init --scenario native-apc --config runs/native/bench.yaml
+# 编辑 model、tokenizer、topology.mixed，确认 DP、TP 和端口
+```
+
+3. 不需要 benchmark proxy/coordinator，不需要安装 barrier hook。依次运行：
+
+```bash
+dsa-bench doctor --config runs/native/bench.yaml
+dsa-bench run --config runs/native/bench.yaml --input 8192 --output 128 --batch 1
+# 小测试通过后再扫描
+dsa-bench run --config runs/native/bench.yaml --input 8192,16384 --output 1024 --batch 1,2,4 --repeat 3
+```
+
+4. 查看 case 是否通过 APC 命中校验，再看客户端 TPOT/TPS/MTP。`cached_tokens` 缺失或不足时，这轮不能作为有效 APC 性能；即使有输出，也不要只看延迟数字。
+
+双机 DP16、128Ki/1Ki 的示例：先把 mixed 配成实际 DP16 路由并调整服务容量，再执行：
+
+```bash
+dsa-bench run --config runs/native/bench.yaml --input 131072 --output 1024 --batch 16,32
+```
+
+这对应总请求数 256/512，长输入需要较多客户端 RAM、结果磁盘和服务缓存空间。若 warmup 建立的前缀被驱逐，增加 timeout 不能解决缓存容量问题。
+
+<a id="lb"></a>
+## 7. 部署和测试：PD 分离 Load Balance
+
+### 7.1 创建配置和附加服务
+
+以下以 KVAF LB 为例，Mooncake 换场景名即可：
+
+```bash
+mkdir -p runs/kvaf-lb
+dsa-bench init --scenario kvaf-lb --config runs/kvaf-lb/bench.yaml
+# 编辑 model/tokenizer、P/D 实际端口、proxy.url、concurrency/requests
+dsa-bench prepare --config runs/kvaf-lb/bench.yaml
+dsa-bench services start --config runs/kvaf-lb/bench.yaml
+dsa-bench services status --config runs/kvaf-lb/bench.yaml
+```
+
+在 `proxy.url` 对应机器上启动服务。默认监听 `0.0.0.0`，url 填其它节点能访问的地址，不能把跨机器回调地址写成 127.0.0.1。
+
+LB 只启动 proxy，不启动 barrier coordinator。Mooncake LB 无需框架补丁；KVAF LB 的 `trace.mode: off` 也无需 observer。**开启 KVAF trace 时，再执行第 9 节的 hook、环境变量和同步步骤。**
+
+### 7.2 启动原生 P/D 服务
+
+保留原生 Connector 配置：Mooncake 使用 `MooncakeConnectorV1`，KVAF 使用 `PDKVoffloadConnector`。使用原有启动脚本、KVAF CPU/初始化服务和端口规划。确保 P/D API 地址与 YAML 完全对应。
+
+KVAF 需要 P/D 数量相等，并且原生配置中的 P→D 地址配对和 YAML 顺序一致；不要只修改 YAML 而不修改原生部署。
+
+如果之前已装 hook 且导出了 `DSA_BENCH_CONFIG`，要同步为当前 LB 的配置和 deployment.json，重启 P/D；LB 配置会跳过 barrier Scheduler。不要让进程继续读取旧 barrier 配置。
+
+### 7.3 测试
+
+```bash
+dsa-bench doctor --config runs/kvaf-lb/bench.yaml
+# 单波小测试：最多 2 条在途，总共 2 条
+dsa-bench run --config runs/kvaf-lb/bench.yaml --input 8192 --output 128 --concurrency 2 --requests 2
+# 持续补充请求，观察吞吐和尾延迟
+dsa-bench run --config runs/kvaf-lb/bench.yaml --concurrency 8,16,32 --requests 256 --verbose
+```
+
+Mooncake 对应 `mooncake-lb` 配置，测试命令相同。LB 优先查看成功率、E2E、TTFT、客户端输出 TPS 和 MTP；客户端并发不能当作实际设备 BS。
+
+内置 proxy 面向 `/v1/completions`、流式输出、token-ID prompt、n=1。KVAF 还使用 `/v1/metaserver` 回调。不能仅因为外部 proxy 有 completions 接口就替换它；还需满足本工具的 `/pd/routing` 和 Connector 握手约定。
+
+<a id="barrier"></a>
+## 8. 部署和测试：PD 分离 Barrier
+
+### 8.1 先确认条件
+
+P/D 数量相等，当前适配的 TP/PP/PCP/DCP 均为 1；使用独占测试实例。模型、max_model_len、max_num_seqs、KVAF DDR/接收容量都应支持所选负载。
+
+以下以 P/D 各 DP2、KVAF barrier 为例。确认成功后将实际部署和 YAML 一起扩展到 DP8/16。Mooncake 使用相同操作流程，但修改场景与 connector 参数。
+
+### 8.2 在 D（本例的控制机）准备配置
+
+```bash
+mkdir -p runs/kvaf-barrier
+dsa-bench init --scenario kvaf-barrier --config runs/kvaf-barrier/bench.yaml
+```
+
+将生成的配置改成实际值，例如：
+
+```yaml
+version: 1
+scenario: kvaf-barrier
+model: glm
+tokenizer: /home/models/glm5-mtp-4l
+topology:
+  prefill: {host: 141.62.38.12, port: 8300, dp: 2, tp: 1}
+  decode: {host: 141.62.38.24, port: 8300, dp: 2, tp: 1}
+proxy:
+  url: http://141.62.38.24:1999
+barrier:
+  url: http://141.62.38.24:1998
+data:
+  source: synthetic
+test:
+  input: [8192]
+  output: [128]
+  batch: [1]
+trace:
+  mode: off
+```
+
+```bash
+dsa-bench prepare --config runs/kvaf-barrier/bench.yaml
+```
+
+`prepare` 生成 `.bench/deployment.json`（配置标识）、`.bench/barrier.token`（协调服务凭据）、`.bench/k-trace.env`（K 采集环境）。它不启动 vLLM，也不改变已有 token/session。
+
+### 8.3 同步到 P/D，并安装 hook
+
+假设 benchmark 在各机器的 `/home/local_kiwi/dsa-bench`，本例在 D 执行：
+
+```bash
+ssh root@141.62.38.12 'mkdir -p /home/local_kiwi/dsa-bench/runs/kvaf-barrier/.bench'
+scp runs/kvaf-barrier/bench.yaml root@141.62.38.12:/home/local_kiwi/dsa-bench/runs/kvaf-barrier/
+scp runs/kvaf-barrier/.bench/deployment.json runs/kvaf-barrier/.bench/barrier.token \
+  root@141.62.38.12:/home/local_kiwi/dsa-bench/runs/kvaf-barrier/.bench/
+```
+
+P/D 使用同一份文件，不要在 P 上重新生成另一套 token。若还有独立客户端，也同步相同配置与凭据。使用相同绝对目录最简单，尤其配置里还有相对路径时。
+
+KVAF 在 P/D 的实际 vLLM Python 环境执行第 4 节安装命令。Mooncake 改 `--connector mooncake`，D 必需。随后在原启动脚本中、vLLM 启动命令之前加入：
+
+```bash
+export DSA_BENCH_CONFIG=/home/local_kiwi/dsa-bench/runs/kvaf-barrier/bench.yaml
+unset A5_BENCH_KVAF_CONFIG
+```
+
+保留原生模型和 Connector 参数。每 Rank API 端口必须与 YAML 对应；如果 launcher 用参数传入 port/rank，就检查传入结果，而不是只检查脚本默认值。
+
+KVAF 的 `kv_port` 使用原生基址，目标分支自行按 DP/TP 计算端口；不要因为 API 端口已经按 Rank 增加，又给 kv_port 重复加一次 Rank。P 的 decode_endpoints、D 的 cpu_addresses、原生初始化服务仍按 KVAF 原部署维护。
+
+### 8.4 启动并试跑
+
+启动顺序：KVAF 原生 CPU/初始化服务（Mooncake 使用自己的原生依赖）→ benchmark services → P/D 服务。
+
+```bash
+# 本例在 D 执行，启动 proxy 和 coordinator
+dsa-bench services start --config runs/kvaf-barrier/bench.yaml
+dsa-bench services status --config runs/kvaf-barrier/bench.yaml
+# 此时用你原有脚本启动 P/D，然后执行：
+dsa-bench doctor --config runs/kvaf-barrier/bench.yaml
+dsa-bench run --config runs/kvaf-barrier/bench.yaml --input 8192 --output 128 --batch 1 --verbose
+```
+
+小测试通过后：
+
+```bash
+dsa-bench run --config runs/kvaf-barrier/bench.yaml --input 8192,16384 --output 1024 --batch 1,2,4 --repeat 3
+```
+
+Mooncake barrier 使用 `mooncake-barrier` 配置，测试步骤相同。检查放行/完成状态、各 Rank 遥测和实际 BS 是否达标，再比较 Decode 指标。
+
+容量不够时，本工具在发送 Prefill 前记录 `SKIPPED_CAPACITY`，不会偷偷降小 batch。其它失败通常停止后续 case；异常后确认 D 已清理本轮请求，再继续。服务日志见配置旁的 `.bench/proxy.log`、`.bench/coordinator.log`，协调事件见 `.bench/coordinator.jsonl`。
+
+<a id="trace"></a>
+## 9. 开启、收集和分析 KV trace
+
+### 9.1 选择观察路径
+
+KV trace 当前仅支持 `kvaf-lb`、`kvaf-barrier`，不支持 Native APC 或 Mooncake。先把对应推理场景在 off 下跑通。
+
+| `trace.mode` | off | off 或 pd-main-store、pd-npu-receive、decode-main-read 的组合；仅 KVAF |
+|---|---|---|
+| `off` | 不采集 KV trace | barrier 自身调度/容量事件仍保留 |
+| `pd-main-store` | P HBM → K DDR 主 KV 入库 | P/D hook；K 补丁、重编译及 profile 环境 |
+| `pd-npu-receive` | P HBM → D HBM 接收 | P/D hook；固定使用 SDK profile |
+| `decode-main-read` | Decode 主 KV 从 DDR 回读 | P/D hook；P/D 启动参数加 `--enforce-eager` |
+
+可同时开启：
+
+```yaml
+trace:
+  mode: [pd-main-store, pd-npu-receive, decode-main-read]
+  directory: /home/local_kiwi/kvaf_trace
+  paths: []
+```
+
+也可以写单个字符串，例如 `mode: pd-main-store`。off 不能与其它项组合；旧 `host/sdk` 取值已取消。
+
+**Decode trace 当前只支持 eager 诊断，不能采集图回放。** 图回放不逐次经过 Python 包装器，不能把图捕获时的一次事件冒充每一步 Decode；本版会明确拒绝图模式。启用场景 3 会改变运行方式，因此不能把这轮 TPOT 当作图模式正式性能。
+
+### 9.2 安装并重启
+
+1. P/D 都安装本版本 benchmark 和第 4 节的 vLLM hook。
+2. 包含 `pd-main-store` 时，在 K 构建环境安装 KVAF 补丁，重新编译、部署。
+3. 修改 YAML 后执行 `prepare`，同步 YAML 与 `.bench/deployment.json` 到 P/D；barrier 还需相同 token。
+4. P/D 启动 shell 导出 `DSA_BENCH_CONFIG`；包含场景 3 时加入 `--enforce-eager`，重启 P/D。
+5. 将生成的 `.bench/k-trace.env` 复制到每个 K 节点，在启动 CPU 服务的同一 shell 中执行：
+
+```bash
+source /path/to/k-trace.env
+# 然后运行原 K CPU 服务启动命令，将 stdout/stderr 保存到本节点独立的 .log 文件
+```
+
+入库场景会设置 `KVAF_CPU_PULL_PROFILE=1`、`KVAF_CPU_PULL_PROFILE_EACH=1`、`KVAF_CPU_PULL_PROFILE_WARMUP=0`；其它模式设置 PROFILE=0。重新配置只影响之后启动的进程，不会修改已运行 K 服务的环境。
+
+### 9.3 跑测试并收集文件
+
+测试命令与原场景相同。建议依次测 off、单独场景 1、单独场景 2、单独场景 3、三者组合，每次修改采集配置后重新 prepare、同步并重启。
+
+P/D JSONL 位于 `trace.directory/<session_id>/`；session_id 可在 deployment.json 查看。K 数据在 CPU 服务 stderr 日志中。把对应实验文件收集到客户端，按节点分目录，避免覆盖同名文件：
+
+```bash
+mkdir -p collected/P collected/D collected/K0 collected/K1
+# 将 P/D JSONL 和各 K 服务日志复制到对应目录；尽量只收集本轮部署的数据
+
+dsa-bench report results/<run-id> --trace-path collected --verbose
+dsa-bench report results/<run-id> --trace-path collected --json > report-with-trace.json
+```
+
+把 `results/<run-id>` 换为 run 命令生成的实际目录。`report` 重新汇总，不重新推理，也不覆盖旧 summary/CSV；用上面的重定向保存补齐 K 日志后的 JSON。运行时 CSV 只包含当时可见的 trace 数据。
+
+### 9.4 实际如何采集
+
+- **入库**：D 侧记录外层协调、异步提交与完成；K 侧使用原有 URMA READ profile。用 region_id、region_epoch、source_id、sequence、mr_id 关联，再核对字节数。
+- **NPU 接收**：observer 调用 SDK 的 profile 功能，保存 Host 各步骤和设备事件时间。这里取消的是用户选择的 host 模式，不是取消 Host 时间指标。
+- **Decode 回读**：在 batch_get 前后记录 NPU stream event，再异步复制 miss_count 到固定页 CPU 内存；后续检查完成后读取耗时。按 miss_count×单 token 输出字节数计算实际远端载荷，不把 HBM 命中算成 DDR 流量。
+
+Decode 每条样本属于一层的整个 Get batch，request_ids 是相关请求集合，不能把整批时间分别算给每条请求。仅采集纯 Decode 路径；Prefill、初始化 Get、MTP local_layer 重用不计入。事件和异步复制仍有开销，请在相同 eager 配置下比较 off/on。
+
+<a id="metrics"></a>
+## 10. 推理性能指标：含义、采集和比较方法
+
+### 10.1 先区分三个数据来源
+
+**客户端 SSE**：客户端给请求打时间戳，并记录流式输出。SSE 是服务逐段发送结果的方式，一段可能有多个 token，不能把“一个网络包”当作“一个 token”。
+
+**Scheduler**：barrier 适配在 vLLM 调度输出中记录每请求实际提交的 token 增量、批大小及 MTP 数据，能观察服务端 Decode。Native APC/LB 当前没有同样的通用采集器。
+
+**Prometheus**：读取服务 `/metrics` 暴露的累计计数，在实验前后相减。用于 APC/LB 的 MTP 等观察；同一 exporter 上的其它业务也会进入差分。
+
+### 10.2 指标定义
+
+| 指标 | 怎么计算 | 怎么理解 |
+|---|---|---|
+| 成功/失败请求数 | 按请求完成和校验状态计数 | 比较性能前先确认失败率；不应只取少数成功请求宣称吞吐提高 |
+| E2E，端到端时延 | 客户端发送到 SSE 流结束 | 包含排队、Prefill、传输、Decode；barrier 还包含人为等待 |
+| TTFT，首输出时延 | 发送到首个实际输出；忽略角色和空事件 | 实际输出可为 text、reasoning 或有效 token IDs，不一定是用户可见正文 |
+| TPOT / client | 每请求 `(最后非空输出时刻−首个输出时刻)/(completion_tokens−1)` | 每请求的平均输出间隔；输出不足 2 token 时 N/A |
+| TPOT / SSE 窗口 | 相邻输出事件时间差 / 本次新增 token 数 | 只有完整真实 token-ID 计数时才提供；受网络和输出合并影响 |
+| TPOT / Scheduler | 相邻调度输出观测时间差 / 对应请求新增 committed token 数 | barrier 服务端归一化输出间隔；MTP 多 token 会折算，不是逐 token 硬件发射时间 |
+| TPS / E2E 输出 | 成功输出 token 总数 / 最早发送到最晚结束的时长 | 整体吞吐；观察时长包括失败请求占据的时间 |
+| TPS / 客户端输出窗口 | 裁剪窗口中完整事件间隔的新增 token 数 / 窗口时长 | 仍可能包含排队、Prefill 干扰，不等于服务端纯 Decode TPS |
+| TPS / Decode 窗口 | 公共窗口中 Scheduler 记录的 token 总数 / 窗口时长 | barrier；需完整 Rank 遥测与已验证的共同主机时钟域，否则不伪造跨机总 TPS |
+| MTP 接受率 / Scheduler | 有效 accepted draft tokens / 有效 draft tokens | barrier 窗口内计数，排除 grammar-invalid draft，不把 bonus token 算作 accepted draft |
+| MTP 接受率 / Prometheus | 测量后减测量前的 accepted / draft counters | APC/LB；排除 APC warmup，但不排除相同 exporter 上其它流量 |
+| 实际 BS | Scheduler 记录每步批大小、分布、达到目标步的比例 | 用来判断目标 batch 是否实现；没有服务端数据时 N/A |
+
+MTP 是一次提出多个候选 token、由模型验证接受的机制。接受率高通常意味着候选更有效，但随机合成输入的接受率不能代表真实业务。
+
+### 10.3 p50、p95、p99 和测量窗口
+
+p95=20ms 表示约 95% 的对应样本不超过 20ms。**先看样本是什么**：client TPOT 的样本是每请求平均值；Scheduler/SSE 窗口 TPOT 的样本是请求×输出事件。两个 p99 不能只因为名字相同就直接比较。
+
+默认 `metrics.trim: 0.1` 将窗口两端各裁去 10%，减小开始和结束的不稳定影响：
+
+- Scheduler 使用各请求输出区间的交集，再裁剪，尽量保留共同 Decode 的时间。
+- 客户端 SSE 使用全轮输出跨度，再裁剪，不保证该时间内所有请求都已进入 Decode。
+- E2E、TTFT 和逐请求平均 TPOT 不做这项裁剪。
+
+总体分位数合并原始样本计算，不平均各 Rank 的 p95。`repeat` 的每轮结果单独保留；本工具不会自动把多轮不同状态混成一个分位数。
+
+### 10.4 怎么做公平比较
+
+先确认 case 成功、APC 命中或 barrier 完成，再检查遥测和实际 BS。保持模型、量化、MTP、输入输出长度、DP/TP、数据、图/eager 模式和负载定义一致；先用 trace=off 建立基线。
+
+LB 比较业务式吞吐/尾延迟，barrier 比较集中 Decode；不要把 barrier 人为等待后的 TTFT 当作正常线上 TTFT。不要用 `1/平均TPOT` 代替多请求系统 TPS。
+
+MTP 默认读取 mixed/D API 的 `/metrics`。如果多个 URL 暴露的是同一组累计 series，只保留一个集群 exporter；否则会重复计数，工具会拒绝聚合。没有可靠分母时接受率为 N/A，不根据 MTP 配置值猜测。
+
+<a id="trace-metrics"></a>
+## 11. KV trace 指标字典
+
+### 11.1 单位和统计方式
+
+`spans_ms` 是 Python/Host 外层区间，单位毫秒；`profile_us` 是 SDK/K 内部时间，单位微秒；`bytes` 是载荷字节数。1ms=1000µs。
+
+每类有效耗时样本分别给出 count、mean、p50、p95、p99、max。count 是事件数，不是请求数；逐层、分片、多 Rank 会产生多条事件。
+
+### 11.2 P/D 外层事件
+
+| 事件 | 含义 | 读数注意点 |
+|---|---|---|
+| `P_EXECUTOR_QUEUE` | P 任务提交到执行线程池，到线程实际开始处理的等待 | 反映软件排队，不是网络传输 |
+| `P_PRODUCTION_WAIT` | 等待 P 端 KV 生产事件完成 | 是 observer 观察到的等待，不等于全部 Prefill 算子时间 |
+| `P_CONTROL_RPC` | P 发起控制调用到返回 | 控制面开销，可能含对端处理；不是 KV 载荷带宽 |
+| `PULL_CALL` | D 的一次 `_pull` 调用 | 可能仅提交异步任务后返回，不能认为数据已经到齐 |
+| `CPU_PULL_TOTAL` | D 首次进入该批 CPU 路径 Pull，直到完成和目录发布返回 | 跨越异步提交/完成；可能包含计算依赖等待及重叠 NPU 接收 |
+| `PULL_TOTAL` | D 的 NPU 路径 Pull 外层完成区间 | 包含接收流程开销，不是纯设备 READ 时间 |
+| `PREPARE_PUT` | D runtime 为入库做准备的调用 | Host 准备阶段 |
+| `SUBMIT_CPU_PULL` | D 请求 K 发起 CPU READ 的调用 | 提交耗时，不等于实际 READ 完成耗时 |
+| `WAIT_CPU_PULL` | D 等待 K READ 完成的调用 | 已在后台执行的部分不会再次完整出现在等待中 |
+| `COMMIT_PUT` | D 提交/发布入库结果的调用 | 元数据和可用性提交阶段 |
+| `WAIT_COMPUTE` | D 等待计算依赖 | 可能拉长外层区间，不应归为纯链路耗时 |
+| `CPU_FINISH_PUBLISH` | D `_finish_cpu_pull` 完成并发布的调用 | 可能包含上述等待和 commit 子阶段 |
+| `REQUEST_KV_READY` | D 检查并成功发布请求整体 KV 可用的调用区间 | 是最终就绪发布，不是从 P 开始到请求 KV 就绪的跨机总时间 |
+| `PULL_BYTES` | D 记录的成功传输片段长度之和 | 按 cpu/npu 路径分类，用于载荷计数和 K 关联核对 |
+
+P 侧通用控制事件无法可靠分到单一传输路径时，报告放在共享阶段，不重复复制到三个场景。
+
+**CPU_PULL 中的 CPU 指 K 鲲鹏 CPU 侧的 READ 路径；CPU_PULL_TOTAL 这个外层时间戳是在 D 侧记录的。** K 在后台实际执行 READ，D 的外层完成等待覆盖了这段工作，但这段工作可以和其它阶段重叠。因此不能再把 K 的 transfer_us 加到 CPU_PULL_TOTAL 上。
+
+### 11.3 K 侧主 KV 入库：`K_CPU_PULL`
+
+来自 K 的 `CPU_PULL_PROFILE mode=batch`，仅成功且能关联到本 case 的样本进入性能统计。
+
+| 字段 | 含义 |
+|---|---|
+| `build_us` | 构建本次 READ 工作请求/提交计划的开销 |
+| `post_us` | 向传输队列提交 READ 工作请求的时间 |
+| `cq_wait_us` | 等待完成队列 CQ 返回 READ 完成的时间；CQ 是 Completion Queue |
+| `transfer_us` | benchmark 计算的 `post_us + cq_wait_us` |
+| `total_us` | 本次 K READ 的总时间，还包含 build 和其它软件开销 |
+| `bytes` | 本次 READ 的载荷字节数 |
+
+transfer_us 不是纯网卡线速时间；它包含软件提交和完成等待。report 当前只汇总上述时间字段，K 原日志中的 read_wrs、post_calls、waves 等其它诊断字段可直接查看原日志。
+
+K/D 关联使用 `(region_id, region_epoch, source_id, sequence, mr_id)`：内存区域及其代次、源标识、操作序号、注册内存标识。**不能用 K 本地 batch 编号等于 D batch 编号来关联。** 缺字段、一个标识对应多个请求、日志冲突或字节数不一致时，记录未关联/歧义，排除出该 case。
+
+### 11.4 PD NPU 接收：`NPU_PULL`
+
+NPU_PULL 外层 span 是 D 调用 SDK 的 Host 时间；下面的 profile 来自 SDK。本场景固定启用 SDK profile，Host 和设备时间同时保留。
+
+| SDK 字段 | 含义 |
+|---|---|
+| `host_total_us` | SDK 原生调用的 Host 总耗时 |
+| `validation_us` | 参数、状态等校验开销 |
+| `buffers_us` | 准备 READ 状态/队列缓冲区和计时资源等开销 |
+| `register_output_us` | 为 D 侧输出缓冲区获取/注册传输访问资源的时间；不是把 KV 复制到输出的时间 |
+| `event_record_us` | Host 记录起止设备事件的开销 |
+| `launch_us` | Host 提交 READ kernel 的开销；提交返回不等于 kernel 执行结束 |
+| `synchronize_us` | Host 等待 stream 完成的时间，可能受该 stream 的前序工作影响 |
+| `event_query_us` | 读取设备事件间隔的 Host 开销 |
+| `status_us` | 回读、检查 READ 执行状态等开销 |
+| `cleanup_us` | READ 完成后的资源清理 |
+| `complete_us` | 向源端确认 Complete/Cancel 的控制调用 |
+| `host_other_us` | host_total 扣除已列 Host 子阶段后的剩余部分 |
+| `kernel_event_us` | 设备起止事件之间的间隔，包含 READ 执行/等待，不是纯链路时间 |
+| `kernel_event_error` | 设备计时错误标识；不是耗时，无效 kernel_event 不计入统计 |
+
+Host 子阶段是 host_total 的分解；kernel_event 是设备时钟的另一次观察，不能再加到 host_total。当前汇总器不会自动给 NPU 接收生成有效带宽字段，不应把它与另外两条路径的带宽字段混为一谈。
+
+### 11.5 Decode 主 KV 回读
+
+| 事件/字段 | 含义 |
+|---|---|
+| `DECODE_MAIN_READ_SUBMIT` | Host 包装调用的提交区间，包含事件记录等采集操作；不表示设备 READ 已完成 |
+| `DECODE_MAIN_READ.kernel_event_us` | batch_get 前后设备事件的间隔；成功完成后才记录 |
+| `miss_tokens` | 本次 Get 中实际需要远端回读的 token 数 |
+| `bytes` | miss_tokens × 单 token 输出字节数，不含 HBM 命中或协议头 |
+| `read_id` | 当前采集器中的 READ 序号，用于区分样本 |
+| `request_ids`、`layer`、`rank` | 该 batch 关联的请求集合、层和 Rank |
+| `DECODE_TRACE_DROPPED` | 待完成采集队列达到上限，跳过本次采集；原 READ 仍执行 |
+
+miss=0 时 bytes=0，不意味着事件时间一定为零；检查、提交和本地路径仍有耗时。
+
+### 11.6 带宽、采集状态和质量检查
+
+有效带宽采用十进制 GB/s：`bytes / (duration_us × 1000)`。当前输出 K_CPU_PULL 的 total_us/transfer_us 带宽，以及 DECODE_MAIN_READ 的 kernel_event_us 带宽；它们是**逐操作有效带宽的分布**，不是把并发节点聚合后的集群吞吐。
+
+K/D bytes 是同一份入库载荷的两次观测，不能相加。不同层/Rank 的时间可能并行，也不能相加当端到端时间。所有时间差都在各自主机/设备时钟域内计算，不拿 P、D、K 的绝对时间戳直接相减。
+
+| 状态/诊断字段 | 如何处理 |
+|---|---|
+| `COLLECTED` | 已获得该场景要求的观测；不证明每一层、每一个 Rank 全覆盖 |
+| `PARTIAL` | 有部分数据，但缺必要阶段、出现错误/无效数据或丢事件；先看原因再使用数值 |
+| `UNAVAILABLE` | 没有可用观测；不是耗时为零 |
+| `coverage` | 实际观察到的角色/Rank 标签，用来检查明显缺失；K 关联信息取自 D，不是完整 K 节点清单 |
+| `unlinked_k_samples` / `ambiguous_k_samples` | K 样本无法关联/关联有歧义；检查 K 补丁、日志范围和 D 字节事件 |
+| `unmatched_events` | 无法归入当前 case 等情况，目录含其它 case 时也会出现 |
+| `failed_events` | 调用或采集失败事件数；status=ok 也不替代 KV 内容正确性校验 |
+| `invalid_lines_or_intervals` | 无法解析、非法时间或无效 profile 等数据数目 |
+| `dropped_events_reported` | 日志队列报告的丢事件数量；同时检查 DECODE_TRACE_DROPPED |
+| `TRACE_CHECKPOINT` / `TRACE_END` | 采集检查点/正常关闭标记；异常杀进程可能来不及输出 |
+| `TRACE_INCOMPLETE` | 释放检查时仍有未完成的 Pull 采集上下文 |
+
+不要只看 COLLECTED：同时检查未关联、失败和丢事件。在线结果缺 K 日志时，入库场景可能为 PARTIAL；收集后离线 report 再分析。
+
+<a id="results"></a>
+## 12. 结果文件、状态和常见问题
+
+### 12.1 查看结果
+
+```bash
+dsa-bench report results/<run-id> --verbose
+dsa-bench report results/<run-id>/<case-id>/summary.json --json
+```
+
+默认 `--short` 展示场景、输入、负载、进度和主要结果；`--verbose` 增加配置、Rank 和窗口细节；`--json` 将最终机器可读结果写 stdout，进度/诊断写 stderr。展示模式不改变采集方式。
+
+每轮有 config.json、index.json；每个 case 有 summary.json、metrics.csv、prompts.jsonl。barrier 还保存 events.jsonl 和控制报告。缺失指标用 null/N/A，不填零；结果会记录输入数据、地址和路径，但不保存 API key 的值。
+
+| 状态 | 含义 |
+|---|---|
+| `PASSED` / `FAILED` | 对应测试/请求完成及校验是否通过，仍需结合具体层级和原因 |
+| `SKIPPED_CAPACITY` | 容量预检不允许目标负载，未发送该轮 Prefill |
+| `TARGET_NOT_MET` | 实际 BS 没有满足目标；保留性能数据并明确标记 |
+| `UNAVAILABLE` / `PARTIAL` | 该项遥测不可用或不完整，不等于整个推理必然失败 |
+
+### 12.2 常见问题
+
+| 现象 | 优先检查 |
+|---|---|
+| doctor 连不上服务 | YAML 地址/端口、容器网络、服务日志；本机 status 只说明本工具进程存在，不保证远端可访问 |
+| 配置摘要不一致、提示重新 prepare | 服务相关 YAML 改过但 deployment.json 或运行进程仍旧；prepare 后同步并重启 |
+| APC cached_tokens 缺失/不足 | 缓存开关、prompt tokens details、Rank 路由、缓存是否被驱逐 |
+| batch=32 被拒绝 | 实际 max_num_seqs、HBM、KVAF DDR/接收槽位和输出/MTP 余量，不能只增客户端 batch |
+| Decode trace 提示 eager | P/D 都加 --enforce-eager 并重启；本版不支持图回放采集 |
+| 有 D trace，没有 K 数据 | 是否安装并编译补丁、启动 K 前是否 source 环境、是否收集 stderr、关联字节是否一致 |
+| MTP 为 N/A | 是否有 draft/accepted counters、exporter 是否重复、计数器是否因重启清零 |
+| 双机没有全局 Scheduler TPS | 尚未验证共同主机时钟域，工具不会把未对齐时间强行合并 |
+| 卸载拒绝覆盖 | 安装后的受管理源码被再次修改；先审查差异，不要直接删除保护记录 |
+
+<a id="restore"></a>
+## 13. 停止服务、关闭采集和卸载补丁
+
+只停止 benchmark 启动的 proxy/coordinator：
+
+```bash
+dsa-bench services stop --config /absolute/path/bench.yaml
+```
+
+它不会停止 vLLM、KVAF CPU server 或其它 NPU 进程。也可用 `services proxy`、`services coordinator` 前台启动，再由自己的进程管理工具托管。
+
+**日常关闭采集**：设置 `trace.mode: off`，prepare、同步配置与 k-trace.env，按新环境重启 P/D/K。无需卸载源码补丁；barrier 必要的调度/容量观测仍存在。
+
+**彻底移除接入**：先停止相关 P/D/K 服务，确认没有正在运行的实验，再执行：
+
+```bash
+dsa-bench install --ascend-root /path/to/vllm-ascend --connector kvaf --restore --check
+dsa-bench install --ascend-root /path/to/vllm-ascend --connector kvaf --restore
+
+dsa-bench install --kvaf-root /path/to/KVAF-Devlop --restore --check
+dsa-bench install --kvaf-root /path/to/KVAF-Devlop --restore
+```
+
+只安装了 Mooncake hook 时使用 `--connector mooncake`，未安装 K 补丁则不需要 KVAF restore。恢复 K 源码后重新编译、部署，再重启；恢复 Python 后重启 P/D。安装后的人工修改或损坏备份会使恢复被拒绝。
+
+空闲 coordinator 重启允许 D 重新注册；活动 epoch 中重启会中止该轮，可能需要清理/重启 D。KVAF 对端实例变化按原生部署要求恢复，必要时同时重启 P，不能跳过 generation 校验。
+
+<a id="reference"></a>
+## 14. 完整配置项参考
+
+下面的“默认”指省略该字段时的行为。`init` 模板可能显式填入示例值，如 batch=[1,2,4]；修改配置时以 YAML 实际内容为准。未知字段、类型错误和负载参数冲突会直接报错。CLI 覆盖只作用于本轮，不写回 YAML。
 
 | 字段 | 默认 | 适用/含义 |
 |---|---|---|
@@ -150,237 +782,25 @@ test:
 | `metrics.trim` | 0.1 | Scheduler/有 token-ID 的客户端输出窗口各裁去 10%；范围 [0,0.5)，不裁 E2E/TTFT/逐请求平均 TPOT |
 | `metrics.token_ids` | true | APC/LB 请求 return_token_ids；不支持该扩展时设 false，窗口 TPOT/TPS 将不可用；barrier 使用 Scheduler 计数 |
 | `metrics.mtp_urls` | 自动取 mixed/D 端点 | Prometheus base URL；[] 禁用；共享 exporter 只选一个，多个端点必须覆盖不重复 series |
-| `trace.mode` | off | off/host/sdk；当前仅 KVAF 支持非 off |
+| `trace.mode` | off | off 或 pd-main-store、pd-npu-receive、decode-main-read 的组合；仅 KVAF |
 | `trace.directory` | .bench/trace | 服务端落盘根目录，按 deployment session 分目录 |
 | `trace.paths` | [] | 本机/共享/已收集 trace 文件或目录；空则扫描 trace.directory |
 | `results` | results | 结果根目录 |
 
 没有 GPU memory utilization、KVAF DDR 地址等服务启动参数：这些继续在 vLLM/KVAF 启动脚本中维护，避免重复配置。本工具不会承诺自动发现所有并行参数，无法独立核实的值标成“配置声明”。
 
-## 4. 部署流程
 
-### 4.1 PD 混部 Native APC
+<a id="compatibility"></a>
+## 15. 适配范围、测试与代码位置
 
-1. 正常启动混部 vLLM，启用 `--enable-prefix-caching --enable-prompt-tokens-details`；确保 Rank 亲和路由可用。
-2. `dsa-bench init --scenario native-apc`，配置 mixed 地址/DP/TP。
-3. 不需要 benchmark proxy/coordinator，也不需要 barrier 补丁。
-4. 运行 doctor 和测试。若 cached_tokens 缺失/不足，结果为 FAILED，仍保留客户端观测用于排错，不将其称为有效 APC Decode 性能。
+本次修改基于 benchmark 的 `refactor/unified-benchmark`，commit `2d6406c5e4d28c6f6af8480e802d3a025f020205`。
+框架接入核对版本为 vllm-ascend `v0.30.0rc2-develop` 的 `f9bf84aab5b3ddba243cf5e02e13e8cff2aa69f3`；
+KVAF 补丁基线为 `codex/cpu-pull-hbm-reference` 的 `7912517c2443afd30288e8d1a8e6f0b48679ab06`。
+安装不要求分支名一致，但相关接口和补丁上下文必须兼容。
 
-### 4.2 Mooncake/KVAF decode barrier
-
-先在运行 coordinator 的机器（通常 D）生成配置和凭据：
-
-```bash
-dsa-bench init --scenario kvaf-barrier --config bench.yaml
-# 编辑 IP、DP、TP、模型和 tokenizer 路径
-dsa-bench prepare --config bench.yaml
-```
-
-`prepare` 创建 `.bench/deployment.json` 和 token，不旋转已有 token/session。生成文件不是第二份手工配置；修改服务相关 YAML 后重新 prepare，再重启受影响服务。
-
-把相同版本代码、bench.yaml、`.bench/deployment.json`、`.bench/barrier.token` 放到 P/D 的同一路径。已有机器各自的 token 不能重新生成。示例（在 D 执行，按实际路径调整）：
-
-```bash
-ssh root@141.62.38.12 'mkdir -p /home/local_kiwi/dsa-bench/.bench'
-scp bench.yaml root@141.62.38.12:/home/local_kiwi/dsa-bench/
-scp .bench/deployment.json .bench/barrier.token \
-  root@141.62.38.12:/home/local_kiwi/dsa-bench/.bench/
-```
-
-在对应 vLLM Python 环境安装接入，先看 diff，再应用：
-
-```bash
-# KVAF 场景：P/D 都执行。原版 Mooncake 场景改 --connector mooncake；D 必需。
-dsa-bench install --connector kvaf \
-  --ascend-root /home/local_kiwi/vllm-ascend-v0.30.0rc2 --check
-dsa-bench install --connector kvaf \
-  --ascend-root /home/local_kiwi/vllm-ascend-v0.30.0rc2
-```
-
-- Mooncake 修改 platform 的 Scheduler 选择接入。
-- KVAF 还在 `bind_pd_backend` 之后接入 observer；不替换 PDKVWorker，不修改 KVAF-Devlop。
-- 安装器按 AST 定位函数，保留其他代码，支持识别已知旧 hook 和重复执行。函数结构不匹配会拒绝。
-- 安装成功只证明 hook 插入成功；D 启动时仍检查关键 Scheduler 语义指纹、KV 管理器和并行布局。不要删除校验绕过不兼容。
-
-在现有 P/D shell 启动脚本的 Python/vllm 命令之前加入：
-
-```bash
-export DSA_BENCH_CONFIG=/home/local_kiwi/dsa-bench/bench.yaml
-unset A5_BENCH_KVAF_CONFIG
-```
-
-保持原生 Connector/KVAF 配置。每个 launcher 子进程仍必须对应一个 DP Rank：
-
-```bash
-export ASCEND_RT_VISIBLE_DEVICES="$1"
-# 在 vllm serve 参数中使用 launcher 传入值：
-# --port "$2" --data-parallel-size "$3" --data-parallel-rank "$4"
-# --data-parallel-address "$5" --data-parallel-rpc-port "$6"
-# --tensor-parallel-size "$7" --data-parallel-size-local 1
-```
-
-这些是已有启动命令中的替换项，不是一条完整 serve 命令。启动 API 端口必须对应 bench.yaml。KVAF 的 `kv_port` 仍用原生基址（例如 31000），该分支自行按 DP/TP 计算端口，**不要再随 API 端口重复加 Rank**。P 的 decode_endpoints、D 的 cpu_addresses 与初始化 coordinator 继续按原生部署配置。
-
-启动顺序：原生 KVAF CPU/初始化服务（KVAF 场景）→ benchmark services → P/D launcher → doctor → smoke test。
-
-```bash
-# 在配置的本机监听端口对应机器启动；只管理本机 benchmark 服务
-dsa-bench services start --config bench.yaml
-dsa-bench services status --config bench.yaml
-# 启动 P/D 后：
-dsa-bench doctor --config bench.yaml
-```
-
-日志在 `.bench/proxy.log`、`.bench/coordinator.log`；事件自动写入 `.bench/coordinator.jsonl`，不需要手工创建 JSON。也可分别前台运行 `services proxy`、`services coordinator`，适合 systemd/容器托管。
-
-### 4.3 Load balance
-
-```bash
-dsa-bench init --scenario mooncake-lb --config bench.yaml
-# 或 --scenario kvaf-lb
-# 编辑配置
-dsa-bench prepare --config bench.yaml
-dsa-bench services start --config bench.yaml
-# 原生 P/D 正常启动后：
-dsa-bench doctor --config bench.yaml
-```
-
-LB 不启动 barrier coordinator。Mooncake LB 无需服务端补丁；KVAF LB 的 off 模式也可接原生服务，启用 trace 才必须安装 observer 并在 P/D 导出 DSA_BENCH_CONFIG。若复用已安装 hook 的环境，统一配置会让 LB 跳过 barrier Scheduler。
-
-内置 proxy 支持 `/v1/completions`、token-ID prompt、n=1、stream=true；KVAF 保留 `/v1/metaserver` 回调。外部 proxy 只有满足相同 `/pd/routing`、协议和路由确认契约才可使用，不能只因有 `/v1/completions` 就认为兼容。
-
-### 4.4 停止与恢复
-
-```bash
-dsa-bench services stop --config bench.yaml
-# 只恢复本安装器修改的文件；后续有用户修改时拒绝覆盖
-dsa-bench install --connector kvaf --ascend-root /path/to/vllm-ascend --restore
-```
-
-services stop 使用记录的 PID 与 Linux 进程启动标识核对，只停止本工具启动的 proxy/coordinator。它不会停止 P/D。配置切换、服务端代码升级、trace 模式变化后需要重启 P/D 才能加载新 hook。
-
-Coordinator 空闲时重启允许 D 重新注册；活动 epoch 中重启会 fail closed，需要清理/重启 D。KVAF 对端 generation/实例变化应按原生部署要求恢复，必要时同时重启 P，不能跳过 generation 校验。
-
-## 5. 测试命令
-
-```bash
-# 预检：后端 health/model、路由、coordinator DP/注册、服务配置标识
-dsa-bench doctor --config bench.yaml
-
-# Barrier smoke test
-dsa-bench run --config bench.yaml --input 8192 --output 128 --batch 1 --short
-
-# APC 或 barrier，默认 --short
-dsa-bench run --config bench.yaml --input 8192,16384 --output 1024 --batch 1,2,4 --repeat 3
-
-# LB，配置中不能留 test.batch
-dsa-bench run --config bench.yaml --concurrency 8,16,32 --requests 256 --verbose
-
-# 128Ki 输入是 131072 tokens，不是 128000
-# 先保证 vLLM max_model_len 可容纳 input+output 及相关余量，如你环境的 133120。
-dsa-bench run --config bench.yaml --input 131072 --output 1024 --batch 16,24,32
-```
-
-DP8、最大 BS32 自动生成 256 条独立输入，无需手工生成 prompts 文件。原生 `max_num_seqs` 只有 16 时，BS24/32 会被容量准入拒绝；必须调整服务容量并重新启动，不能只改客户端 batch。HBM、DDR、接收槽位、输出长度/MTP 余量仍可能进一步限制可行 BS。
-
-容量拒绝在发送 Prefill 前发生，记录 `SKIPPED_CAPACITY` 并继续后续 case。其他失败停止后续 case；Ctrl+C 取消在途工作并保留结果。异常后先检查 D 是否 drained，再继续测试。
-
-### 数据集
-
-```yaml
-data:
-  source: jsonl
-  path: prompts/128k.jsonl
-  length_policy: exact
-```
-
-每行：`{"prompt_token_ids": [123, 456, ...]}`，或 `{"prompt": "文本"}`。文本先用本地 tokenizer 编码，发送 token IDs，不再套聊天模板。
-
-当前保守校验要求不同请求的**首 token ID 不同**，比首个完整 KV block 不同更严格，保证不共享任何完整前缀 block；后面的 token 可以相同。真实数据集可能不满足此条件，将被拒绝，而不是悄悄修改内容。所有请求附加独立 cache_salt；APC warmup/replay 使用同一个 salt，不同 case 使用不同 salt。
-
-合成数据在有效、非特殊 token ID 集中随机生成，种子固定。它用于受控长度/缓存实验，**不代表真实语言负载或真实业务 MTP 接受率**。
-
-## 6. 结果、回显与指标口径
-
-- `--short`：场景、声明拓扑、模型、输入来源/长度、BS/并发、进度、总体指标、trace 阶段汇总。
-- `--verbose`：增加完整配置、Rank 指标/客户端 Rank 分组、窗口和 trace Rank 细节。没有真实 Rank 信息不编造分组。
-- `--json`：stdout 仅最终机器可读 JSON；进度和诊断到 stderr。
-- 展示模式不影响采集。`report` 可以重新展示已有结果，不重新推理。
-
-```bash
-dsa-bench report results/<run-id> --verbose
-dsa-bench report results/<run-id>/<case-id>/summary.json --json
-```
-
-每次运行保存 `config.json`、`index.json`；每 case 保存 `summary.json`、`metrics.csv`、`prompts.jsonl`，barrier 还保存 `events.jsonl` 和原始控制报告。配置不保存 API key 值，但会记录地址、路径及输入数据；结果目录按工作负载隐私要求管理。所有时间单位在字段中明确，缺失指标为 null/N/A，不记为 0。
-
-| 指标 | 采集及计算 |
-|---|---|
-| E2E | 客户端发送到 SSE 流结束；成功请求逐请求 mean/p50/p95/p99；含排队、Prefill、KV、屏障等待 |
-| TTFT | 发送到首个实际输出（text/content/reasoning/reasoning_content 或有效输出 token IDs）；忽略角色/空事件 |
-| TPOT / client | 每请求 `(最后非空输出时刻 - 首个输出时刻)/(usage completion_tokens - 1)`；输出<=1 时 N/A；SSE 合并会影响该观察值 |
-| TPOT / SSE 窗口 | 仅有完整真实 token-ID 计数时：窗口内相邻输出事件间隔 / 本次新增 token 数，再汇总请求×输出事件样本；不把 chunk 当 token |
-| TPOT / Scheduler | barrier 的 Scheduler update_from_output 记录 committed token delta；相邻观测间隔 / 每请求新增 token；总体合并 Rank 原始样本，不平均 Rank p95/p99 |
-| TPS / E2E 输出 | 成功输出 token 总量 / 最早请求发送到最晚请求结束；失败请求时间仍进入观察范围，失败率另列 |
-| TPS / 客户端输出窗口 | 全体请求输出跨度裁剪窗口内完整事件间隔的新增 token 总数 / 窗口时长；可能含排队空隙/P 工作，**不是 Scheduler Decode TPS** |
-| TPS / Decode 窗口 | barrier 有完整 Rank 遥测与已验证同一主机时钟域时，公共窗口 token 总量 / 时长；跨主机未验证时不计算假对齐全局 TPS |
-| MTP / Scheduler | barrier 窗口内 accepted draft tokens / 有效 draft tokens；排除 grammar-invalid draft，不含 bonus，按 token 加权 |
-| MTP / Prometheus | APC/LB 测量前后 token counters 差分；可用 accepted-per-position 求和补充 accepted；没有 draft token 分母不猜 num_speculative_tokens；排除 APC warmup，但包含同 exporter 其他流量 |
-| 实际 BS | barrier Scheduler 输出的 batch 分布和目标步占比；APC/LB 无服务端样本时 N/A；目标 BS 和客户端并发不等价 |
-
-Scheduler 窗口是各请求输出区间交集再裁剪；客户端 SSE 窗口是全 wave 输出跨度再裁剪，二者不可直接混比。MTP 一次返回多个 token，归一化 TPOT 不是逐 token 的设备发射时间。
-
-Prometheus 默认探测 mixed/D API 端点的 `/metrics`。多个 URL 出现重复 series 会拒绝聚合；可配置唯一集群 exporter 或确实不重叠的 exporter。只有私有 Scheduler 的输出事件才可支持 barrier 的精细窗口指标；不要用 `1/总体TPOT` 冒充多请求系统 TPS。
-
-正确性状态与遥测/BS 状态分开。客户端观测存在不代表 APC 验证成功；barrier PASS 不代表每个指标可用。BS 未达标不把已有性能数据删除。
-
-## 7. KV trace
-
-```yaml
-trace:
-  mode: host       # off / host / sdk
-  directory: /home/local_kiwi/kvaf_trace
-  paths: []        # 若用收集目录，在这里填写；否则扫描 directory
-```
-
-- `off`：关闭细粒度 trace；barrier 必要的调度与容量事件仍有开销。
-- `host`：采集 P 排队/生产等待/控制 RPC，D pull/等待/提交/目录发布等主机调用时段；异步 JSONL 写入。
-- `sdk`：在 host 基础上，复用 KVAF `batch_get_raw_addr(profile=True)` 返回的原生 profile。需要对应 SDK 支持；不会自动开启远端 K 节点 profiling。
-
-修改模式后：重新 `prepare`，同步 YAML/deployment/token 到 P/D，**重启 P/D**。客户端 CLI 不能为已运行进程动态装载 trace。
-
-trace 按 deployment session 写入 `<directory>/<session-id>/P-<rank>-<pid>.jsonl` / D 文件；事件包含 session、role、rank 和已有请求/层/分块上下文。case 汇总按请求 ID 中的 case UUID 过滤，无法归属的事件计入 unmatched，不伪造归属。
-
-本地/共享目录会在测试后自动汇总；远端 P 文件需要收集。示例：
-
-```bash
-mkdir -p collected/P collected/D
-# 将对应 session 文件复制到这里，保留 P-/D- 文件名
-scp 'root@141.62.38.12:/home/local_kiwi/kvaf_trace/<session-id>/*.jsonl' collected/P/
-cp /home/local_kiwi/kvaf_trace/<session-id>/*.jsonl collected/D/
-dsa-bench report results/<run-id> --trace-path collected --verbose
-```
-
-离线 report 不覆盖原始 summary，只重新计算并展示；`--json > report-with-trace.json` 可导出。缺 P/D 文件显示 PARTIAL/UNAVAILABLE。`COLLECTED` 仅说明已收到双侧事件，不证明覆盖所有 Rank/层；coverage 列出实际覆盖，丢事件计数是文件范围。
-
-阶段显示 count/mean/p50/p95/p99/max、路径字节数、SDK profile、丢事件数。**嵌套/并行 host spans 不相加**；REQUEST_KV_READY 是发布函数耗时，不是总 KV 传输耗时；不同主机 monotonic 时间不能相减。没有真实设备传输时间时不输出“纯网络带宽”。
-
-trace 会产生计时、Python 包装、队列和 IO 开销。正式性能基线使用 off；用相同配置单独跑 host/sdk 对比。当前不自动评估开销百分比，不自动采集远端 K 节点。
-
-## 8. 兼容性及局限
-
-- 当前 barrier 仅适配已经验证的 vLLM/vLLM-Ascend RC2 Scheduler/AsyncScheduler/RecomputeScheduler/AsyncRecomputeScheduler，TP=PP=PCP=DCP=1、支持的 FullAttentionManager 共享 block pool。更多布局需要新 adapter 和实机验证。
-- `platform.py`/`connector.py` 不变不代表兼容：Scheduler、KV manager、request/output 结构、KVAF runtime/SDK 的语义也重要。保留关键方法 AST 指纹检查，注释/格式变化不会改变该指纹；关键语义变更需人工适配。
-- 安装器只插入 hook、不整文件覆盖；运行时接口检查仍是保护。未知关键 barrier 语义必须拒绝运行；缺少可选指标只能降为 N/A。
-- Native APC/LB 当前通过客户端 SSE/token IDs 和 Prometheus 统计，不自动给任意 vLLM 分支装通用 Scheduler collector。因此这些场景不会输出伪造的服务端实际 Batch/Decode TPS。
-- KVAF 请求外部 ID 的 `cmpl-<request_id>-0` 映射、generation、D-first 回调仍是此分支协议契约，升级前需做 smoke test。
-- KVAF trace observer 依赖已验证 runtime/receiver/sender 方法及 DDR slot 语义；SDK 变化不保证自动兼容。没有修改 KVAF-Devlop 源文件。
-- 合成输入首 token 唯一是一项保守约束，当前不接受首 token 相同但首 block 不同的数据集。每个 case 全量构建 prompts，128Ki×高并发需要足够客户端 RAM/磁盘。
-- barrier 一次只运行一个 epoch；为稳定容量和 APC/MTP 归属，使用独占实例。不会自动清空其他业务缓存、杀其他进程或降小 BS 来得到“成功”。
-- 内置服务当前使用 HTTP、单 proxy worker。HTTPS/访问控制由现有反向代理或受控网络提供，API key 可转发；coordinator 使用独立 token。
-- 结果中 partial/失败的性能可用于排错，不能与完整成功实验直接比较。当前不提供 SLO goodput、速率分布或跨主机时钟校准。
-
-## 9. 测试与代码布局
+barrier 会核对 Scheduler、KV 管理器等关键方法的语义指纹，当前适配
+Scheduler/AsyncScheduler/RecomputeScheduler/AsyncRecomputeScheduler 和 FullAttentionManager 共享 block pool。
+仅 platform/connector 文件不变不能证明整个框架兼容。遇到不兼容应适配代码，不要删除检查。
 
 ```bash
 python3 -m pip install -e '.[test]'
@@ -388,12 +808,17 @@ python3 -m pytest -q
 python3 -m compileall -q dsa_bench pd_barrier
 ```
 
-测试包含五种流程的 CPU 模拟协议、MTP 多 token 输出、重复 exporter、APC hit 缺失、容量不足、部分 KV、释放顺序、Batch 未达标、跨主机时钟、错误/取消清理、安装幂等和恢复保护。CPU 测试不证明 NPU 正确性或性能无回退。
+本版 CPU 回归测试 118 项通过，另有 3 个 subtests；覆盖五种流程模拟、缓存验证、容量检查、
+MTP 计数、trace 关联及补丁安装/恢复保护。Ruff 检查通过。尚未完成真实 NPU 端到端验证、完整 KVAF 编译及采集开销量化。
 
-实机验收建议每种场景先 8Ki/128、BS1 或并发2，再 8Ki/1024 扫描；检查 usage、缓存命中、完整遥测、实际 BS、MTP 计数与 trace off/host 差异；最后增加长输入/高 BS。保留升级前后配置、版本、结果作对比。
+| 位置 | 内容 |
+|---|---|
+| `dsa_bench/config.py`、`cli.py` | 配置与命令入口 |
+| `dsa_bench/workflows.py`、`proxy.py` | 测试流程与代理 |
+| `dsa_bench/metrics.py`、`reporting.py`、`trace.py` | 指标计算、展示及 KV 事件关联 |
+| `dsa_bench/install.py` | vLLM hook 安装与恢复 |
+| `dsa_bench/install_kvaf.py`、`kvaf_patch.py` | KVAF 本地安装器和内置补丁 |
+| `pd_barrier/` | Scheduler 屏障、容量控制及服务端采集 |
+| `tests/` | 不依赖 NPU 的自动化测试 |
 
-- `dsa_bench/`：统一 CLI、配置、输入、工作流、proxy、客户端指标、报告、部署接入。
-- `pd_barrier/`：保留并复用的 Scheduler gate、容量/控制协议、KVAF observer 和服务端指标；旧 Python import 路径继续可用。
-- `tests/`：独立 CPU 测试，无需 NPU。
-
-仅维护本 README；不再维护 phase 专用入口和多份操作文档。
+历史 .env 和 phase 专用脚本不再作为本分支入口，使用本 README 的 YAML 和 dsa-bench 命令。

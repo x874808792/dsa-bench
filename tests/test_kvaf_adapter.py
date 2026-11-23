@@ -176,7 +176,7 @@ class TraceTests(unittest.TestCase):
                 pass
 
         module = "vllm_ascend.distributed.kv_transfer.kvaf.pd.transfer"
-        for mode in ("host", "sdk"):
+        for mode in ("pd-npu-receive",):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 cfg = Path(tmp) / "cfg"
                 cfg.write_text(
@@ -234,9 +234,7 @@ class TraceTests(unittest.TestCase):
                     self.assertEqual(
                         rt.batch_get_raw_addr(), dict(state="DONE", sequence=17)
                     )
-                    self.assertEqual(
-                        calls, [{"profile": True}] if mode == "sdk" else [{}]
-                    )
+                    self.assertEqual(calls, [{"profile": True}])
                     self.assertEqual(
                         MemorySink.instances[-1].rows[-1]["profile"]["kernel_event_us"],
                         12,

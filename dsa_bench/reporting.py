@@ -91,15 +91,29 @@ def render(r, verbose=False):
         lines.append(
             f"KV trace: {trace['status']} | 覆盖 {trace['coverage']} | 丢事件 {trace['dropped_events_reported']}"
         )
-        for stage, v in trace["spans_ms"].items():
-            lines.append(
-                f"  {stage}: count={v['count']} mean={fmt(v['mean'])} p95={fmt(v['p95'])} max={fmt(v['max'])} ms"
-            )
+        for scenario, group in trace.get("scenarios", {}).items():
+            lines.append(f"  {scenario}: {group['status']} | bytes={group['bytes']}")
+            for unit, field in (
+                ("ms", "spans_ms"),
+                ("us", "profile_us"),
+                ("GB/s", "bandwidth_GB_s"),
+            ):
+                for stage, v in group[field].items():
+                    lines.append(
+                        f"    {stage}: n={v['count']} mean={fmt(v['mean'])} p50={fmt(v['p50'])} p95={fmt(v['p95'])} p99={fmt(v['p99'])} {unit}"
+                    )
+        grouped = {
+            name
+            for group in trace.get("scenarios", {}).values()
+            for name in group["spans_ms"]
+        }
+        for name, values in trace["spans_ms"].items():
+            if name not in grouped:
+                lines.append(
+                    f"  共享控制阶段 {name}: n={values['count']} mean={fmt(values['mean'])} p95={fmt(values['p95'])} ms"
+                )
         lines.append(
-            "  bytes: "
-            + json.dumps(trace["bytes"])
-            + " | SDK profile (us): "
-            + json.dumps(trace["sdk_profile_us"])
+            f"  K 未关联={trace.get('unlinked_k_samples', 0)} 歧义={trace.get('ambiguous_k_samples', 0)}"
         )
         if verbose:
             lines.append("  Rank trace: " + json.dumps(trace["per_rank"]))
@@ -134,6 +148,15 @@ def save_csv(path, r):
         "decode_window_tps": perf.get("global_decode_tps"),
         "mtp_acceptance": perf.get("mtp_acceptance") if perf else mtp.get("acceptance"),
     }
+    for scenario, group in r.get("kv_trace", {}).get("scenarios", {}).items():
+        prefix = f"trace.{scenario}"
+        row[f"{prefix}.status"] = group["status"]
+        for source, size in group["bytes"].items():
+            row[f"{prefix}.bytes.{source}"] = size
+        for field in ("spans_ms", "profile_us", "bandwidth_GB_s"):
+            for metric, values in group[field].items():
+                for statistic, value in values.items():
+                    row[f"{prefix}.{field}.{metric}.{statistic}"] = value
     with path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(row))
         writer.writeheader()
