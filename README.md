@@ -463,7 +463,7 @@ Mooncake barrier 使用 `mooncake-barrier` 配置，测试步骤相同。检查�
 
 KV trace 当前仅支持 `kvaf-lb`、`kvaf-barrier`，不支持 Native APC 或 Mooncake。先把对应推理场景在 off 下跑通。
 
-| `trace.mode` | off | off 或 pd-main-store、pd-npu-receive、decode-main-read 的组合；仅 KVAF |
+| `trace.mode` | 观察什么 | 额外要求 |
 |---|---|---|
 | `off` | 不采集 KV trace | barrier 自身调度/容量事件仍保留 |
 | `pd-main-store` | P HBM → K DDR 主 KV 入库 | P/D hook；K 补丁、重编译及 profile 环境 |
