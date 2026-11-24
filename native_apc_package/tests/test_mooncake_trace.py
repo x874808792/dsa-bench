@@ -220,6 +220,7 @@ class InstallerTests(unittest.TestCase):
         notify_method = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
                              and n.name == "_send_done_recv_signal")
         scope.update(zmq=SimpleNamespace(Socket=object), logging=SimpleNamespace(DEBUG=10),
+                     RemotePortInfo=dict, DONE_RECVING_MSG=b"done_recving_msg",
                      ensure_zmq_send=lambda *a: None,
                      ensure_zmq_recv=lambda *a: b"ACK")
         exec(compile(ast.Module(body=[notify_method], type_ignores=[]),
