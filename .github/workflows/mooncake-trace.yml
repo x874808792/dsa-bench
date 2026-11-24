@@ -1,0 +1,32 @@
+name: Mooncake trace CPU tests
+on:
+  push:
+    branches: ["codex/mooncake-load-balance-trace"]
+  pull_request:
+    paths:
+      - "native_apc_package/kv_trace/**"
+      - "native_apc_package/scripts/*mooncake_trace.py"
+      - "native_apc_package/tests/test_mooncake_trace.py"
+      - "native_apc_package/examples/disaggregated_prefill_v1/load_balance_proxy_server_example_pd.py"
+      - ".github/workflows/mooncake-trace.yml"
+permissions:
+  contents: read
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Fetch pinned upstream connector
+        run: |
+          curl --fail --location --retry 3 \
+            https://raw.githubusercontent.com/vllm-project/vllm-ascend/7d825229c77025cfb185a010c25819c1214b9450/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py \
+            --output /tmp/mooncake_connector.py
+      - name: Compile and test
+        env:
+          MOONCAKE_TRACE_UPSTREAM_FILE: /tmp/mooncake_connector.py
+        run: |
+          python -m compileall -q native_apc_package/kv_trace native_apc_package/scripts/install_mooncake_trace.py native_apc_package/scripts/report_mooncake_trace.py native_apc_package/examples/disaggregated_prefill_v1/load_balance_proxy_server_example_pd.py
+          python -m unittest discover -s native_apc_package/tests -p test_mooncake_trace.py -v

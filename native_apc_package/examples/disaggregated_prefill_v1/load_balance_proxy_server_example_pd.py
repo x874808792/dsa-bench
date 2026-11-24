@@ -134,6 +134,10 @@ from multiprocessing.managers import BaseManager
 from pathlib import Path
 from typing import Any, cast
 
+# The proxy may be launched directly from its examples directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from kv_trace import runtime as _kv_trace
+
 import httpx
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -926,11 +930,18 @@ async def send_request_to_service(
 ):
     req_data = build_prefill_request(req_data)
     headers = auth_headers(request_id, dp_rank)
+    operation_id = uuid.uuid4().hex
     max_attempts = max(1, max_retries)
     for attempt in range(1, max_attempts + 1):
         try:
+            attempt_id = f"{operation_id}:{attempt}"
+            _kv_trace.emit("proxy_prefill_attempt", request_id=request_id,
+                           attempt_id=attempt_id, endpoint=str(client.base_url))
             response = await client.post(endpoint, json=req_data, headers=headers)
             response.raise_for_status()
+            response.extensions["bench_trace_attempt"] = attempt_id
+            _kv_trace.emit("proxy_prefill_response", request_id=request_id,
+                           attempt_id=attempt_id)
             return response
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 400 or attempt == max_attempts:
@@ -953,12 +964,18 @@ async def stream_service_response(
     dp_rank: int | None = None,
 ):
     headers = auth_headers(request_id, dp_rank)
+    operation_id = uuid.uuid4().hex
     max_attempts = max(1, max_retries)
     req_data = req_data.copy()
     if not req_data.get("stream", False):
         req_data.pop("stream_options", None)
     for attempt in range(1, max_attempts + 1):
         first_chunk_sent = False
+        _kv_trace.emit("proxy_decode_attempt", request_id=request_id,
+                       attempt_id=f"{operation_id}:{attempt}",
+                       remote_request_id=(req_data.get("kv_transfer_params") or {}).get("remote_request_id"),
+                       remote_engine_id=(req_data.get("kv_transfer_params") or {}).get("remote_engine_id"),
+                       endpoint=str(client.base_url))
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
                 if response.status_code >= 400:
@@ -1093,6 +1110,12 @@ async def assign_instances(
             await runtime.schedule("release_decoder", decoder_key, decoder_score)
         raise
 
+    _kv_trace.emit("proxy_route", request_id=request_id,
+                   attempt_id=response.extensions.get("bench_trace_attempt"),
+                   remote_request_id=kv_transfer_params.get("remote_request_id"),
+                   remote_engine_id=kv_transfer_params.get("remote_engine_id"),
+                   prefill_endpoint=str(prefiller_client.base_url),
+                   decode_endpoint=str(decoder_client.base_url))
     logger.debug("Using %s %s", prefiller_client.base_url, decoder_client.base_url)
     return InstanceInfo(
         request_id=request_id,

@@ -1,0 +1,87 @@
+{
+  "upstream_commit": "7d825229c77025cfb185a010c25819c1214b9450",
+  "upstream_blob": "e31a2e808faa7d290d210cf1ca6d7de773d24548",
+  "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py",
+  "edits": [
+    {
+      "old": "GET_META_MSG = b\"get_meta_msg\"",
+      "new": "from . import mooncake_bench_trace as _trace\n\nGET_META_MSG = b\"get_meta_msg\""
+    },
+    {
+      "old": "        self.request_queue.put(trans_info)",
+      "new": "        _trace.enqueue(trans_info)\n        self.request_queue.put(trans_info)"
+    },
+    {
+      "old": "    def _handle_request(self, req_meta: dict[str, Any]):\n        request_id",
+      "new": "    def _handle_request(self, req_meta: dict[str, Any]):\n        _trace.task_begin(req_meta)\n        request_id"
+    },
+    {
+      "old": "            all_tasks_done = self._mark_request_task_done(request_id, all_task_done)",
+      "new": "            _trace.emit(\"pull_done\", req_meta, failed=transfer_failed)\n            all_tasks_done = self._mark_request_task_done(request_id, all_task_done)"
+    },
+    {
+      "old": "                        self._reformat_pending_kv_caches(request_id)",
+      "new": "                        with _trace.span(\"postprocess\", req_meta):\n                            self._reformat_pending_kv_caches(request_id)"
+    },
+    {
+      "old": "                self.task_tracker.update_done_task_count(request_id)\n                with self.proc_not_transfer_request_lock:",
+      "new": "                _trace.emit(\"ready\", req_meta,\n                            failed=transfer_failed or self._is_failed_recv_request(request_id))\n                self.task_tracker.update_done_task_count(request_id)\n                with self.proc_not_transfer_request_lock:"
+    },
+    {
+      "old": "            self._send_done_recv_signal(remote_request_id, remote_host, remote_handshake_port, remote_port_send_num)\n",
+      "new": "            self._send_done_recv_signal(remote_request_id, remote_host, remote_handshake_port, remote_port_send_num)\n            _trace.emit(\"task_end\", req_meta)\n"
+    },
+    {
+      "old": "        if num_local_blocks == 0 and not has_replicate_k_blocks:\n            return",
+      "new": "        if num_local_blocks == 0 and not has_replicate_k_blocks:\n            _trace.emit(\"skip_read\", req_meta, reason=\"no_remote_blocks\")\n            return"
+    },
+    {
+      "old": "        if not has_remote_metadata:\n            self._get_remote_metadata(remote_host, remote_handshake_port)",
+      "new": "        _trace.emit(\"metadata_cache\", req_meta, hit=has_remote_metadata)\n        if not has_remote_metadata:\n            with _trace.span(\"metadata_fetch\", req_meta):\n                self._get_remote_metadata(remote_host, remote_handshake_port)"
+    },
+    {
+      "old": "        with self.remote_metadata_lock:\n            remote_kv_caches_base_addrs",
+      "new": "        _trace.emit(\"prepare_begin\", req_meta)\n        with self.remote_metadata_lock:\n            remote_kv_caches_base_addrs"
+    },
+    {
+      "old": "        if not src_list:\n            return",
+      "new": "        if not src_list:\n            _trace.emit(\"prepare_end\", req_meta)\n            _trace.emit(\"skip_read\", req_meta, reason=\"empty_transfer_list\")\n            return"
+    },
+    {
+      "old": "        ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)",
+      "new": "        _trace.emit(\"prepare_end\", req_meta)\n        ret = _trace.read(self.engine, session_id, src_list, dst_list, length_list, req_meta)"
+    },
+    {
+      "old": "        sock: zmq.Socket | None = None  # type: ignore\n        try:\n            sock = self._get_remote_socket(remote_host, remote_handshake_port)\n            data_bytes",
+      "new": "        notify = _trace.notify_begin(request_id, remote_host, remote_handshake_port)\n        sock: zmq.Socket | None = None  # type: ignore\n        try:\n            sock = self._get_remote_socket(remote_host, remote_handshake_port)\n            data_bytes"
+    },
+    {
+      "old": "            if resp != b\"ACK\":",
+      "new": "            _trace.emit(\"notify_result\", notify, ok=resp == b\"ACK\")\n            if resp != b\"ACK\":"
+    },
+    {
+      "old": "                logger.debug(\"Returned socket to pool for %s:%d\", remote_host, remote_handshake_port)\n\n    def _get_remote_socket",
+      "new": "                logger.debug(\"Returned socket to pool for %s:%d\", remote_host, remote_handshake_port)\n            _trace.emit(\"notify_end\", notify)\n\n    def _get_remote_socket"
+    },
+    {
+      "old": "        return done_sending, done_recving",
+      "new": "        for req_id in done_recving:\n            _trace.emit(\"reported\", request_id=req_id)\n        return done_sending, done_recving"
+    },
+    {
+      "old": "        for req_id, meta in metadata.requests.items():\n            if meta.do_virtual:",
+      "new": "        for req_id, meta in metadata.requests.items():\n            _trace.emit(\"receive_begin\", request_id=req_id,\n                        remote_request_id=meta.remote_request_id,\n                        remote_engine_id=meta.remote_engine_id,\n                        local_engine_id=self.engine_id,\n                        tp_rank=self.tp_rank, dp_rank_local=self.dp_rank,\n                        pp_rank=self.pp_rank)\n            if meta.do_virtual:\n                _trace.emit(\"virtual\", request_id=req_id)"
+    },
+    {
+      "old": "                    self.kv_recv_thread.task_tracker.add_not_transfer_request(req_id)\n                continue",
+      "new": "                    self.kv_recv_thread.task_tracker.add_not_transfer_request(req_id)\n                _trace.emit(\"ready\", request_id=req_id, failed=False)\n                continue"
+    },
+    {
+      "old": "        if self.kv_send_thread is not None and self.dcp_size == 1:",
+      "new": "            _trace.emit(\"dispatch_end\", request_id=req_id)\n\n        if self.kv_send_thread is not None and self.dcp_size == 1:"
+    },
+    {
+      "old": "                elif msg[0] == DONE_RECVING_MSG:\n                    logger.debug",
+      "new": "                elif msg[0] == DONE_RECVING_MSG:\n                    _trace.emit(\"producer_done_received\", request_id=msg[1])\n                    logger.debug"
+    }
+  ]
+}
