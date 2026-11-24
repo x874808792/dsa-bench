@@ -219,7 +219,7 @@ class InstallerTests(unittest.TestCase):
         # write real JSONL, then consume it through the offline report.
         notify_method = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
                              and n.name == "_send_done_recv_signal")
-        scope.update(zmq=SimpleNamespace(Socket=object),
+        scope.update(zmq=SimpleNamespace(Socket=object), logging=SimpleNamespace(DEBUG=10),
                      ensure_zmq_send=lambda *a: None,
                      ensure_zmq_recv=lambda *a: b"ACK")
         exec(compile(ast.Module(body=[notify_method], type_ignores=[]),
