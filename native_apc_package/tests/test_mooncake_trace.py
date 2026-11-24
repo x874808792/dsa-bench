@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 import sys
 import threading
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -118,6 +119,25 @@ class ReportTests(unittest.TestCase):
             self.assertTrue(any("stream_end" in w for w in warnings))
             self.assertTrue(any("b.jsonl" in w for w in warnings))
 
+    def test_missing_entire_notification_is_detected(self):
+        es = [e for e in fixture() if not e["event"].startswith("notify_")]
+        rows, _, _ = report.summarize(es)
+        self.assertEqual(rows[0]["status"], "INCOMPLETE")
+
+    def test_cli_writes_report_and_strict_rejects_partial(self):
+        with tempfile.TemporaryDirectory() as d:
+            trace = Path(d, "events.jsonl")
+            es = [dict(e, seq=i + 1) for i, e in enumerate(fixture())]
+            trace.write_text("".join(json.dumps(e) + "\n" for e in es))
+            with patch.object(sys, "argv", ["report", str(trace), "--out", d + "/out", "--strict"]), \
+                 patch("builtins.print"):
+                self.assertEqual(report.main(), 2)
+            self.assertTrue(Path(d, "out/requests.csv").exists())
+            self.assertTrue(Path(d, "out/tasks.csv").exists())
+            self.assertTrue(Path(d, "out/report.html").exists())
+            summary = json.loads(Path(d, "out/summary.json").read_text())
+            self.assertEqual(summary["counts"]["OK"], 1)
+
     def test_reused_request_id_is_incomplete(self):
         rows, _, _ = report.summarize(fixture() + [event("receive_begin", 22)])
         self.assertEqual(rows[0]["status"], "INCOMPLETE")
@@ -183,7 +203,8 @@ class InstallerTests(unittest.TestCase):
         fake.pending_reformat_lock = threading.Lock()
         fake.proc_not_transfer_request_lock = threading.Lock()
         meta = dict(request_id="d", remote_request_id="p", remote_host="host",
-                    remote_handshake_port=1, remote_port_send_num={}, all_task_done=True)
+                    remote_handshake_port=1, remote_port_send_num={}, all_task_done=True,
+                    local_block_ids=([1],))
         with patch.object(runtime, "emit") as emit:
             scope["_handle_request"](fake, meta)
             ready = [c for c in emit.call_args_list if c.args[0] == "ready"]
@@ -194,6 +215,39 @@ class InstallerTests(unittest.TestCase):
             scope["_handle_request"](fake, meta)
             ready = [c for c in emit.call_args_list if c.args[0] == "ready"]
             self.assertTrue(ready[0].kwargs["failed"])
+        # Execute the actual patched handler + ACK method with fake transport,
+        # write real JSONL, then consume it through the offline report.
+        notify_method = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+                             and n.name == "_send_done_recv_signal")
+        scope.update(zmq=SimpleNamespace(Socket=object),
+                     ensure_zmq_send=lambda *a: None,
+                     ensure_zmq_recv=lambda *a: b"ACK")
+        exec(compile(ast.Module(body=[notify_method], type_ignores=[]),
+                     "<real-notify>", "exec"), scope)
+        fake._send_done_recv_signal = lambda *a: scope["_send_done_recv_signal"](fake, *a)
+        engine = Mock()
+        engine.batch_transfer_sync_read.return_value = 0
+        def transfer(meta):
+            runtime.emit("metadata_cache", meta, hit=True)
+            with runtime.span("prepare", meta):
+                pass
+            runtime.read(engine, "peer", [1], [2], [1024], meta)
+        fake._transfer_kv_cache_all_groups = transfer
+        with tempfile.TemporaryDirectory() as logs:
+            with patch.dict(os.environ, {"MOONCAKE_BENCH_TRACE_DIR": logs,
+                                        "MOONCAKE_BENCH_TRACE_RUN_ID": "integration"}):
+                runtime.emit("receive_begin", meta)
+                runtime.enqueue(meta)
+                runtime.emit("dispatch_end", meta)
+                scope["_handle_request"](fake, meta)
+                runtime.emit("reported", request_id="d")
+                runtime.close()
+            events, warnings = report.load_events([logs])
+            rows, _, _ = report.summarize(events)
+            self.assertFalse(warnings)
+            self.assertEqual(rows[0]["status"], "OK", rows)
+            self.assertEqual(rows[0]["bytes"], 1024)
+            self.assertEqual(rows[0]["notification_failures"], 0)
         with tempfile.TemporaryDirectory() as d:
             target = Path(d) / installer.SPEC["path"]
             target.parent.mkdir(parents=True)

@@ -115,6 +115,8 @@ def summarize(events):
                    remote_engine_id=begin.get("remote_engine_id") if begin else None,
                    local_engine_id=begin.get("local_engine_id") if begin else None,
                    tp_rank=begin.get("tp_rank") if begin else None,
+                   dp_rank_local=begin.get("dp_rank_local") if begin else None,
+                   pp_rank=begin.get("pp_rank") if begin else None,
                    kv_receive_total_ms=total, completion_poll_wait_ms=poll,
                    routing_dispatch_ms=duration(begin, one(es, "dispatch_end")),
                    bytes=0, read_call_count=0, task_count=len(ts))
@@ -143,6 +145,14 @@ def summarize(events):
             prep_ms = pair(tes, "prepare")
             if read_start and prep_ms is None:
                 issues.append("incomplete_prepare:" + tid)
+            if read_start and cache is None:
+                issues.append("missing_metadata_cache:" + tid)
+            pull_done = one(tes, "pull_done")
+            if (duration(begin, enqueue) is None or duration(start, pull_done) is None
+                    or duration(pull_done, ready) is None):
+                issues.append("invalid_task_timeline:" + tid)
+            if not any(e["event"] == "notify_begin" for e in tes):
+                issues.append("missing_notification:" + tid)
             task = dict(run_id=run_id, stream_id=sid, request_id=rid, task_id=tid,
                         queue_wait_ms=wait, metadata_fetch_ms=meta_ms if cache and not cache["hit"] else 0,
                         transfer_prepare_ms=prep_ms, kv_read_ms=read_ms,
