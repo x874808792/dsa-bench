@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from .kvaf_patch import PATCH
+from .kvaf_patch import PATCH, PERSISTENT_WORKER_PATCH
 
 FILES = (
     "runtime/src/cpu_pull_trace_context.h",
@@ -90,7 +90,12 @@ def install_kvaf(root, *, restore=False, check=False):
                 result = subprocess.run(
                     ["git", "apply", "--whitespace=nowarn", "-"],
                     cwd=staging,
-                    input=PATCH,
+                    input=(
+                        PERSISTENT_WORKER_PATCH
+                        if b"void StartWorker(std::uint64_t source_id)"
+                        in before[FILES[2]]
+                        else PATCH
+                    ),
                     text=True,
                     capture_output=True,
                 )

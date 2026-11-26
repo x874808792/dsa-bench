@@ -796,6 +796,7 @@ dsa-bench install --kvaf-root /path/to/KVAF-Devlop --restore
 本次修改基于 benchmark 的 `refactor/unified-benchmark`，commit `2d6406c5e4d28c6f6af8480e802d3a025f020205`。
 框架接入核对版本为 vllm-ascend `v0.30.0rc2-develop` 的 `f9bf84aab5b3ddba243cf5e02e13e8cff2aa69f3`；
 KVAF 补丁基线为 `codex/cpu-pull-hbm-reference` 的 `7912517c2443afd30288e8d1a8e6f0b48679ab06`。
+K 侧安装器也适配 KVAF-Develop/main 的 95a14f1c，复用 READ 线程时逐批更新日志标识。
 安装不要求分支名一致，但相关接口和补丁上下文必须兼容。
 
 barrier 会核对 Scheduler、KV 管理器等关键方法的语义指纹，当前适配

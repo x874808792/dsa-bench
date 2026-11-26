@@ -83,3 +83,20 @@ def test_cli(source, capsys):
 
     assert main(["install", "--kvaf-root", str(source), "--check"]) == 0
     assert "no files written" in capsys.readouterr().out
+
+
+def test_persistent_worker_snapshots_identity_for_each_read(source):
+    fixture = Path(__file__).parent / "fixtures/kvaf_main/worker_excerpt.cc"
+    worker = source / FILES[2]
+    shutil.copyfile(fixture, worker)
+    original = snapshot(source)
+    install_kvaf(source)
+    code = worker.read_text()
+    assert code.index("for (;;)") < code.index("CpuPullTraceScope trace")
+    assert (
+        code.index("CpuPullTraceScope trace")
+        < code.index("lock.unlock()")
+        < code.index("backend->Read")
+    )
+    install_kvaf(source, restore=True)
+    assert snapshot(source) == original
