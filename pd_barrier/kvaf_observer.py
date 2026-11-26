@@ -93,6 +93,12 @@ def wrap(obj, name, sink, stage):
     setattr(obj, name, call)
 
 
+def _ddr_free_slots(slots):
+    if hasattr(slots, "extents"):
+        return sum(end - start for start, end in slots.extents)
+    return len(slots.free) + slots.capacity - slots.next_key
+
+
 def attach_receiver(receiver, rank):
     c = config()
     if not c:
@@ -110,7 +116,7 @@ def attach_receiver(receiver, rank):
                 run_id=c["run_id"],
                 pid=os.getpid(),
                 target_layers=len(receiver.pool.indices),
-                ddr_free_slots=len(slots.free) + slots.capacity - slots.next_key,
+                ddr_free_slots=_ddr_free_slots(slots),
                 receive_free_slots=len(receiver.pool.policy._receive_free),
                 idle=not receiver.requests
                 and not receiver.writer.receiving

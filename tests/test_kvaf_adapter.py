@@ -61,6 +61,13 @@ class CapacityTests(unittest.TestCase):
                 r.requests.clear()
                 r.release()
                 refresh(cap)
+                slots = NS(extents=[(3, 7), (12, 18)])
+                r.writer.slots[656, 128] = slots
+                r.release()
+                self.assertEqual(refresh(cap)["ddr_free_slots"], 10)
+                slots.extents.clear()
+                r.seed()
+                self.assertEqual(refresh(cap)["ddr_free_slots"], 0)
                 self.assertFalse(list(Path(tmp).glob("*.jsonl")))
 
     def test_stale_run_rejected(self):
