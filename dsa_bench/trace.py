@@ -192,6 +192,7 @@ def summarize_trace(paths, case_id=None, modes=None):
         for s in selected
     }
     coverage, bytes_by_path, seen_bytes = set(), Counter(), set()
+    receive = defaultdict(lambda: {"begins": [], "ready": []})
     unmatched = count = errors = 0
     for row in rows:
         if not selected:
@@ -224,6 +225,21 @@ def summarize_trace(paths, case_id=None, modes=None):
             if group:
                 group["failed_events"] += 1
             continue
+        if row.get("role") == "D" and event in (
+            "REQUEST_RECEIVE_BEGIN",
+            "REQUEST_KV_READY",
+        ):
+            key = tuple(
+                row.get(k)
+                for k in ("session_id", "clock", "rank", "request_id", "generation")
+            )
+            if all(x is not None for x in key):
+                if event == "REQUEST_RECEIVE_BEGIN":
+                    receive[key]["begins"].append(row.get("receive_begin_ns"))
+                else:
+                    receive[key]["ready"].append(
+                        (row.get("end_ns"), row.get("transferred"))
+                    )
         if "start_ns" in row or "end_ns" in row:
             a, b = row.get("start_ns"), row.get("end_ns")
             if not finite(a) or not finite(b) or b < a:
@@ -303,6 +319,25 @@ def summarize_trace(paths, case_id=None, modes=None):
             group[field] = {k: summary(v) for k, v in group[field].items()}
         group["bytes"] = dict(group["bytes"])
         group["events"] = dict(ev)
+    request_rows = []
+    for key, markers in receive.items():
+        record = dict(
+            zip(("session_id", "clock", "rank", "request_id", "generation"), key)
+        )
+        record.update(status="INCOMPLETE", kv_receive_total_ms=None)
+        begins, ready = markers["begins"], markers["ready"]
+        if (
+            begins
+            and all(type(t) is int and t >= 0 for t in begins)
+            and len(ready) == 1
+        ):
+            end, transferred = ready[0]
+            start = min(begins)  # start_load_kv may replay a seed.
+            if type(end) is int and end >= start and type(transferred) is bool:
+                record["status"] = "OK" if transferred else "ZERO_TRANSFER"
+                if transferred:
+                    record["kv_receive_total_ms"] = (end - start) / 1e6
+        request_rows.append(record)
     statuses = [g["status"] for g in groups.values()]
     return {
         "status": "UNAVAILABLE"
@@ -314,6 +349,8 @@ def summarize_trace(paths, case_id=None, modes=None):
         "scenarios": groups,
         "files": len(seen_files),
         "matched_events": count,
+        "kv_receive_total_ms": stats([r["kv_receive_total_ms"] for r in request_rows]),
+        "receive_requests": request_rows,
         "unmatched_events": unmatched,
         "coverage": sorted(coverage),
         "invalid_lines_or_intervals": invalid,

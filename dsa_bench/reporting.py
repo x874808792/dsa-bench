@@ -91,6 +91,11 @@ def render(r, verbose=False):
         lines.append(
             f"KV trace: {trace['status']} | 覆盖 {trace['coverage']} | 丢事件 {trace['dropped_events_reported']}"
         )
+        if v := trace.get("kv_receive_total_ms"):
+            lines.append(
+                f"  D 每请求 kv_receive_total_ms: n={v['count']} mean={fmt(v['mean'])} "
+                f"p50={fmt(v['p50'])} p95={fmt(v['p95'])} p99={fmt(v['p99'])} ms"
+            )
         for scenario, group in trace.get("scenarios", {}).items():
             lines.append(f"  {scenario}: {group['status']} | bytes={group['bytes']}")
             for unit, field in (
@@ -148,6 +153,8 @@ def save_csv(path, r):
         "decode_window_tps": perf.get("global_decode_tps"),
         "mtp_acceptance": perf.get("mtp_acceptance") if perf else mtp.get("acceptance"),
     }
+    for stat, value in r.get("kv_trace", {}).get("kv_receive_total_ms", {}).items():
+        row[f"trace.kv_receive_total_ms.{stat}"] = value
     for scenario, group in r.get("kv_trace", {}).get("scenarios", {}).items():
         prefix = f"trace.{scenario}"
         row[f"{prefix}.status"] = group["status"]

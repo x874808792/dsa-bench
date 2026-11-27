@@ -283,21 +283,39 @@ def attach_receiver(receiver, rank):
     if set(selected).intersection(("pd-main-store", "pd-npu-receive")) and hasattr(
         receiver, "_maybe_publish"
     ):
+        seed_request = receiver.seed
+
+        def receive(request_id, external_id, seed):
+            start = time.monotonic_ns()
+            result = seed_request(request_id, external_id, seed)
+            sink.emit(
+                dict(
+                    event="REQUEST_RECEIVE_BEGIN",
+                    request_id=request_id,
+                    generation=seed.generation,
+                    receive_begin_ns=start,
+                )
+            )
+            return result
+
+        receiver.seed = receive
         publication = receiver._maybe_publish
 
         def publish_request(request):
             before = request["published"]
             start = time.monotonic_ns()
             result = publication(request)
+            end = time.monotonic_ns()
             if request["published"] and not before:
                 sink.emit(
                     dict(
                         event="REQUEST_KV_READY",
+                        transferred=any(request["paths"].values()),
                         request_id=request["id"],
                         generation=request["seed"].generation,
                         rank=rank,
                         start_ns=start,
-                        end_ns=time.monotonic_ns(),
+                        end_ns=end,
                         status="ok",
                     )
                 )

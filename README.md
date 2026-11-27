@@ -621,6 +621,12 @@ transfer_us 不是纯网卡线速时间；它包含软件提交和完成等待�
 
 K/D 关联使用 `(region_id, region_epoch, source_id, sequence, mr_id)`：内存区域及其代次、源标识、操作序号、注册内存标识。**不能用 K 本地 batch 编号等于 D batch 编号来关联。** 缺字段、一个标识对应多个请求、日志冲突或字节数不一致时，记录未关联/歧义，排除出该 case。
 
+#### D 每请求接收耗时 `kv_receive_total_ms`
+
+在 `kvaf-lb` 或 `kvaf-barrier` 启用 `pd-main-store`、`pd-npu-receive` 任一项即可采集此指标。起点是 D worker 在 `start_load_kv` 为本请求首次进入接收注册（seed）；终点是所有必需层、分块和成员满足完成条件、DDR 目录及 HBM 尾块就绪，成功发布给 Decode。一个 worker 的一次请求产生一个毫秒值。计时包含两端之间的准备、等待及重叠传输，结束于全局 barrier 释放之前。
+
+对照 Mooncake 的 `receive_begin → ready` 时读取 `kv_trace.kv_receive_total_ms` 的 count、mean、p50、p95、p99；`kv_trace.receive_requests` 保留各 worker、请求及 generation 的明细。重复 seed 保留首次时间；缺边界、跨进程、零传输样本不进入均值。每端需核对有效 count 和实际请求数，TP 多 worker 时按 worker 解读。同一个会话复制两份同一 JSONL 不会增加次数。旧日志缺接收起点，需更新 D 侧 benchmark、重启 D worker 后重测。仅用 D JSONL 即可离线重算；K 日志用于 READ 分解。
+
 ### 11.4 PD NPU 接收：`NPU_PULL`
 
 NPU_PULL 外层 span 是 D 调用 SDK 的 Host 时间；下面的 profile 来自 SDK。本场景固定启用 SDK profile，Host 和设备时间同时保留。
