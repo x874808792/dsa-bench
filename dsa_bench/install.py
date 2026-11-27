@@ -112,12 +112,18 @@ def patched(text, kind):
     return result
 
 
-def install(root, connector, *, restore=False, check=False):
+def install(root, connector, *, restore=False, check=False, mooncake_trace=False):
     root = Path(root).resolve()
     manifest = root / ".dsa-bench-install.json"
     previous = json.loads(manifest.read_text()) if manifest.exists() else {}
     changes = []
     paths = [PLATFORM] + ([CONNECTOR] if connector == "kvaf" else [])
+    if mooncake_trace:
+        from .mooncake.patch import CONNECTOR as moon_connector, instrument
+
+        if connector != "mooncake":
+            raise ValueError("--mooncake-trace requires --connector mooncake")
+        paths.append(moon_connector)
     if restore:
         paths = list(previous)
     if restore and not paths:
@@ -136,7 +142,12 @@ def install(root, connector, *, restore=False, check=False):
             if sha(new) != item["before"]:
                 raise ValueError("backup checksum mismatch")
         else:
-            new = patched(text, "platform" if rel == PLATFORM else "connector")
+            if mooncake_trace and rel == moon_connector:
+                if rel in previous and sha(text) == previous[rel]["after"]:
+                    continue
+                new = instrument(path, text)
+            else:
+                new = patched(text, "platform" if rel == PLATFORM else "connector")
             if new == text:
                 continue
             if backup.exists() and backup.read_text() != text:

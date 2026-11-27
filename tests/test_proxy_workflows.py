@@ -17,7 +17,7 @@ from test_unified import sse
 
 
 class ProxyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_lb_kvaf_pair_selection_generation_and_cleanup(self):
+    async def test_lb_kvaf_independent_selection_generation_and_cleanup(self):
         app = None
         seen = []
 
@@ -59,6 +59,7 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=app), base_url="http://proxy"
             ) as c,
         ):
+            busy = app.state.p_pool.acquire(0)
             responses = await asyncio.gather(
                 *(
                     c.post(
@@ -77,10 +78,14 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 {r.headers["X-PD-Decode-Rank"] for r in responses}, {"0", "1"}
             )
-            for r in responses:
-                self.assertEqual(
-                    r.headers["X-PD-Prefill-Rank"], r.headers["X-PD-Decode-Rank"]
+            self.assertTrue(
+                any(
+                    r.headers["X-PD-Prefill-Rank"] != r.headers["X-PD-Decode-Rank"]
+                    for r in responses
                 )
+            )
+            app.state.p_pool.release(busy)
+            for r in responses:
                 self.assertIn("[DONE]", r.text)
         self.assertEqual(app.state.pending, {})
         self.assertEqual(app.state.d_pool.active, [0, 0])

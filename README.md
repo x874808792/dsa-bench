@@ -98,9 +98,9 @@ APC 是 Automatic Prefix Caching，即自动前缀缓存。benchmark 为不同�
 不做 APC warmup。benchmark 最多同时保持 `concurrency` 条请求，每完成一条就补充一条，直到发送完 `requests`。请求经历排队、Prefill、KV 交接和 Decode，客户端指标覆盖这些真实流程。
 
 - **Mooncake LB**：proxy 分别选择 P 和 D；P 完成 Prefill 后，把原生 KV 传输描述交给 D。
-- **KVAF LB**：P0/D0、P1/D1 等构成配对池，选择在途请求较少的一对。先联系 D 建立接收关系，再走 P/D 原生回调握手，这就是代码中的 D-first。
+- **KVAF LB**：P、D 分别选择在途请求最少的实例，P 的计数在 Prefill 返回时释放。先联系 D 建立接收关系，再走 P/D 原生回调握手，这就是代码中的 D-first。
 
-KVAF 当前要求 P/D DP 数相等，不是 P/D 任意独立调度。proxy 只知道经过自身的流量，因此只启动一个 proxy worker，并避免混入绕过它的压测流量。
+LB 对 P 和 D 分别调度。proxy 只知道经过自身的流量，因此只启动一个 proxy worker，并避免混入绕过它的压测流量。
 
 ### 2.3 Barrier：KV 到齐后统一放行 Decode
 
@@ -168,7 +168,7 @@ dsa-bench install --ascend-root /path/to/vllm-ascend --connector kvaf --check
 dsa-bench install --ascend-root /path/to/vllm-ascend --connector kvaf
 ```
 
-Mooncake barrier 改为 `--connector mooncake`，只接入 platform；D 必需。Native APC 和 Mooncake LB 不需要这些补丁。KVAF LB 在 trace=off 时也可以使用原生服务。
+Mooncake barrier 改为 `--connector mooncake`，只接入 platform；D 必需。Native APC 和关闭 trace 的 Mooncake LB 可直接运行。KVAF LB 在 trace=off 时也可以使用原生服务。
 
 `--check` 显示待修改内容而不写文件；安装会保存备份及 `.dsa-bench-install.json`。入口只有在启动环境设置 `DSA_BENCH_CONFIG` 时才加载。Python 源码安装后要重启 P/D。
 
@@ -339,13 +339,13 @@ dsa-bench services status --config runs/kvaf-lb/bench.yaml
 
 在 `proxy.url` 对应机器上启动服务。默认监听 `0.0.0.0`，url 填其它节点能访问的地址，不能把跨机器回调地址写成 127.0.0.1。
 
-LB 只启动 proxy，不启动 barrier coordinator。Mooncake LB 无需框架补丁；KVAF LB 的 `trace.mode: off` 也无需 observer。**开启 KVAF trace 时，再执行第 9 节的 hook、环境变量和同步步骤。**
+LB 只启动 proxy，不启动 barrier coordinator。关闭 trace 的 Mooncake LB 无需框架补丁；KVAF LB 的 `trace.mode: off` 也无需 observer。**开启 KVAF trace 时，再执行第 9 节的 hook、环境变量和同步步骤。**
 
 ### 7.2 启动原生 P/D 服务
 
 保留原生 Connector 配置：Mooncake 使用 `MooncakeConnectorV1`，KVAF 使用 `PDKVoffloadConnector`。使用原有启动脚本、KVAF CPU/初始化服务和端口规划。确保 P/D API 地址与 YAML 完全对应。
 
-KVAF 需要 P/D 数量相等，并且原生配置中的 P→D 地址配对和 YAML 顺序一致；不要只修改 YAML 而不修改原生部署。
+Barrier 需要等量 P/D。LB 独立选择 P、D，KVAF 的每个 P 都需要配置可到达全部候选 D 的 decode_endpoints。
 
 如果之前已装 hook 且导出了 `DSA_BENCH_CONFIG`，要同步为当前 LB 的配置和 deployment.json，重启 P/D；LB 配置会跳过 barrier Scheduler。不要让进程继续读取旧 barrier 配置。
 
@@ -461,7 +461,7 @@ Mooncake barrier 使用 `mooncake-barrier` 配置，测试步骤相同。检查�
 
 ### 9.1 选择观察路径
 
-KV trace 当前仅支持 `kvaf-lb`、`kvaf-barrier`，不支持 Native APC 或 Mooncake。先把对应推理场景在 off 下跑通。
+KV trace 支持 `kvaf-lb`、`kvaf-barrier` 和 `mooncake-lb`。先把对应推理场景在 off 下跑通。
 
 | `trace.mode` | 观察什么 | 额外要求 |
 |---|---|---|
@@ -627,6 +627,33 @@ K/D 关联使用 `(region_id, region_epoch, source_id, sequence, mr_id)`：内�
 
 对照 Mooncake 的 `receive_begin → ready` 时读取 `kv_trace.kv_receive_total_ms` 的 count、mean、p50、p95、p99；`kv_trace.receive_requests` 保留各 worker、请求及 generation 的明细。重复 seed 保留首次时间；缺边界、跨进程、零传输样本不进入均值。每端需核对有效 count 和实际请求数，TP 多 worker 时按 worker 解读。同一个会话复制两份同一 JSONL 不会增加次数。旧日志缺接收起点，需更新 D 侧 benchmark、重启 D worker 后重测。仅用 D JSONL 即可离线重算；K 日志用于 READ 分解。
 
+#### Mooncake Load Balance 接收 trace
+
+在原版 vLLM-Ascend RC2 的 D 节点安装 benchmark，并在安装 connector hook 时加上 `--mooncake-trace`。同一份文件系统上的多个 D rank 只需安装一次。补丁按旧版 trace 验证的上游源码版本校验，支持识别已由旧安装器修改且备份完整的 connector。
+
+```bash
+dsa-bench install --ascend-root "$ASCEND_SRC" --connector mooncake --mooncake-trace --check
+dsa-bench install --ascend-root "$ASCEND_SRC" --connector mooncake --mooncake-trace
+```
+
+在 `scenario: mooncake-lb` 的 bench.yaml 中设置：
+
+```yaml
+trace:
+  mode: mooncake-receive
+  directory: /home/local_kiwi/mooncake_trace/lb-dp2
+```
+
+执行 `dsa-bench prepare --config "$CFG"`，D 的 launcher 导出 `DSA_BENCH_CONFIG="$CFG"`，重启 D 和 dsa-bench proxy。多机使用同一 deployment session（复制同一份 bench.yaml 和 .bench/deployment.json）。P 使用原生服务即可。proxy 记录请求标识与 P 返回的远端标识以关联 D trace。后续每组 input/output/concurrency 可以直接运行：
+
+```bash
+dsa-bench run --config "$CFG" --input 131072 --output 1024 --concurrency 2 --requests 2 --verbose
+```
+
+采集可见的 D 和 proxy 日志新增区间，保存在 case 的 `mooncake-window/`。文件分布在不同机器时，将该 session 的 D 和 proxy JSONL 汇总到同一目录，再运行 `dsa-bench report "$RESULT" --trace-path "$COLLECT" --verbose`。报告按 case 和远端标识匹配，JSON、CSV 和 HTML 沿用 dsa-bench 的输出。DP2/TP1 发送两个请求时应有两个有效样本。覆盖不足、事件缺失或映射有歧义时检查 trace 状态与有效 count。
+
+`kv_receive_total_ms` 是 D 开始接收到 KV 就绪的请求耗时。`kv_read_sum_ms` 是同一请求内所有同步 READ 调用累计耗时；`queue_wait_sum_ms/max_ms` 描述接收线程排队；其余阶段分别统计元数据获取、地址准备、后处理及完成通知。metadata cache 的命中指远端元数据。JSON 的 `receive_requests`、`tasks` 可查看逐 worker、逐请求和逐读取任务明细。恢复源码使用 `dsa-bench install --ascend-root "$ASCEND_SRC" --connector mooncake --restore`。
+
 ### 11.4 PD NPU 接收：`NPU_PULL`
 
 NPU_PULL 外层 span 是 D 调用 SDK 的 Host 时间；下面的 profile 来自 SDK。本场景固定启用 SDK profile，Host 和设备时间同时保留。
@@ -788,7 +815,7 @@ dsa-bench install --kvaf-root /path/to/KVAF-Devlop --restore
 | `metrics.trim` | 0.1 | Scheduler/有 token-ID 的客户端输出窗口各裁去 10%；范围 [0,0.5)，不裁 E2E/TTFT/逐请求平均 TPOT |
 | `metrics.token_ids` | true | APC/LB 请求 return_token_ids；不支持该扩展时设 false，窗口 TPOT/TPS 将不可用；barrier 使用 Scheduler 计数 |
 | `metrics.mtp_urls` | 自动取 mixed/D 端点 | Prometheus base URL；[] 禁用；共享 exporter 只选一个，多个端点必须覆盖不重复 series |
-| `trace.mode` | off | off 或 pd-main-store、pd-npu-receive、decode-main-read 的组合；仅 KVAF |
+| `trace.mode` | off | off 或 pd-main-store、pd-npu-receive、decode-main-read 的组合（KVAF）；mooncake-lb 可选 mooncake-receive |
 | `trace.directory` | .bench/trace | 服务端落盘根目录，按 deployment session 分目录 |
 | `trace.paths` | [] | 本机/共享/已收集 trace 文件或目录；空则扫描 trace.directory |
 | `results` | results | 结果根目录 |

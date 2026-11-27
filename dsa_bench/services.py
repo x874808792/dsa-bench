@@ -28,11 +28,19 @@ def serve(c, role):
         cfg = c["proxy"]
         u = urlparse(cfg["url"])
         routes = {r: endpoints(c["topology"][r]) for r in ("prefill", "decode")}
+        trace_route = None
+        if "mooncake-receive" in c["trace"]["mode"]:
+            from .mooncake import runtime
+            from .runtime import service_config
+
+            runtime.configure(service_config(c["_config_path"])[1])
+            trace_route = runtime.emit
         uvicorn.run(
             create_app(
                 routes,
                 cfg["url"],
                 c["test"]["timeout"],
+                trace_route=trace_route,
                 connector=c["scenario"].split("-")[0],
                 mode="barrier" if c["scenario"].endswith("barrier") else "lb",
             ),

@@ -50,6 +50,11 @@ def parser():
             targets.add_argument("--kvaf-root", type=Path)
             s.add_argument("--connector", choices=["mooncake", "kvaf"])
             s.add_argument("--check", action="store_true")
+            s.add_argument(
+                "--mooncake-trace",
+                action="store_true",
+                help="install verified Mooncake LB trace probes",
+            )
             s.add_argument("--restore", action="store_true")
     return p
 
@@ -73,7 +78,7 @@ def main(argv=None):
             if a.kvaf_root:
                 from .install_kvaf import install_kvaf
 
-                if a.connector:
+                if a.connector or a.mooncake_trace:
                     raise ValueError("--connector applies only to --ascend-root")
                 print(install_kvaf(a.kvaf_root, restore=a.restore, check=a.check))
             else:
@@ -81,7 +86,11 @@ def main(argv=None):
                     raise ValueError("--ascend-root requires --connector")
                 print(
                     install(
-                        a.ascend_root, a.connector, restore=a.restore, check=a.check
+                        a.ascend_root,
+                        a.connector,
+                        restore=a.restore,
+                        check=a.check,
+                        mooncake_trace=a.mooncake_trace,
                     )
                 )
             return 0
@@ -97,11 +106,24 @@ def main(argv=None):
             for path in paths:
                 r = json.loads(path.read_text())
                 if a.trace_path:
-                    r["kv_trace"] = summarize_trace(
-                        a.trace_path,
-                        case_id=r.get("case_id"),
-                        modes=r.get("config", {}).get("trace", {}).get("mode"),
-                    )
+                    if r.get("config", {}).get("trace", {}).get("mode") == [
+                        "mooncake-receive"
+                    ]:
+                        from .mooncake.report import report
+
+                        d = r["topology"]["decode"]
+                        r["kv_trace"] = report(
+                            a.trace_path,
+                            r["case_id"],
+                            r.get("expected_requests"),
+                            d["tp"] * d["pp"],
+                        )
+                    else:
+                        r["kv_trace"] = summarize_trace(
+                            a.trace_path,
+                            case_id=r.get("case_id"),
+                            modes=r.get("config", {}).get("trace", {}).get("mode"),
+                        )
                 reports.append(r)
                 if not a.json:
                     print(render(r, a.verbose))

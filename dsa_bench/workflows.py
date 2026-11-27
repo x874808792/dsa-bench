@@ -261,7 +261,14 @@ async def sweep(c, emit, completed):
             )
             for role, r in c["topology"].items():
                 emit(f"  {role}: DP{r['dp']} TP{r['tp']} PP{r['pp']}（配置声明）")
+            moon_trace = "mooncake-receive" in c["trace"]["mode"]
+            trace_paths = c["trace"]["paths"] or [c["trace"]["directory"]]
+            baseline = None
             try:
+                if moon_trace:
+                    from .mooncake.report import offsets
+
+                    baseline = offsets(trace_paths)
                 count = (
                     c["test"]["requests"]
                     if lb
@@ -290,11 +297,24 @@ async def sweep(c, emit, completed):
             finally:
                 if c["trace"]["mode"] != "off":
                     try:
-                        metadata["kv_trace"] = summarize_trace(
-                            c["trace"]["paths"] or [c["trace"]["directory"]],
-                            case_id=eid,
-                            modes=c["trace"]["mode"],
-                        )
+                        if moon_trace:
+                            from .mooncake.report import report
+
+                            metadata["kv_trace"] = report(
+                                trace_paths,
+                                eid,
+                                c["test"]["requests"],
+                                c["topology"]["decode"]["tp"]
+                                * c["topology"]["decode"]["pp"],
+                                baseline,
+                                directory / "mooncake-window",
+                            )
+                        else:
+                            metadata["kv_trace"] = summarize_trace(
+                                c["trace"]["paths"] or [c["trace"]["directory"]],
+                                case_id=eid,
+                                modes=c["trace"]["mode"],
+                            )
                     except Exception as exc:
                         metadata.setdefault("warnings", []).append(
                             "Trace summary failed: " + str(exc)

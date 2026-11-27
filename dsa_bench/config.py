@@ -223,9 +223,9 @@ def load(path="bench.yaml", overrides=None):
                 raise ValueError("input + output exceeds declared max_model_len")
     if c["scenario"] != "native-apc":
         c["proxy"]["url"] = url(c["proxy"].get("url", "http://127.0.0.1:1999"))
-        if barrier or c["scenario"].startswith("kvaf"):
+        if barrier:
             if c["topology"]["prefill"]["dp"] != c["topology"]["decode"]["dp"]:
-                raise ValueError("barrier/KVAF paired routing requires matching P/D DP")
+                raise ValueError("barrier paired routing requires matching P/D DP")
     if barrier:
         c["barrier"]["url"] = url(c["barrier"].get("url", "http://127.0.0.1:1998"))
         for name in roles:
@@ -239,7 +239,10 @@ def load(path="bench.yaml", overrides=None):
         raise ValueError("data.path required for jsonl")
     selected = trace_scenarios(c["trace"]["mode"])
     c["trace"]["mode"] = list(selected) if selected else "off"
-    if c["trace"]["mode"] != "off" and not c["scenario"].startswith("kvaf"):
+    if selected == ("mooncake-receive",):
+        if c["scenario"] != "mooncake-lb":
+            raise ValueError("mooncake-receive requires mooncake-lb")
+    elif selected and not c["scenario"].startswith("kvaf"):
         raise ValueError("KV trace currently supported only by KVAF adapter")
     for section, key in [
         ("data", "path"),

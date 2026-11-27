@@ -37,11 +37,7 @@ async def check(c, client=None):
                 expected = (
                     "explicit-endpoint-rank"
                     if c["scenario"].endswith("barrier")
-                    else (
-                        "least-inflight-pair"
-                        if c["scenario"].startswith("kvaf")
-                        else "least-inflight"
-                    )
+                    else "least-inflight"
                 )
                 if route.get("policy") != expected:
                     raise ValueError(

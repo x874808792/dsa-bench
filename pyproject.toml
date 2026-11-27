@@ -22,6 +22,7 @@ include = ["dsa_bench*", "pd_barrier*"]
 
 [tool.setuptools.package-data]
 pd_barrier = ["verified_api.json"]
+"dsa_bench.mooncake" = ["patch_spec.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -36,3 +37,4 @@ select = ["F"]
 
 [tool.ruff.format]
 exclude = ["tests/fixtures/upstream_remote_hooks.py"]
+

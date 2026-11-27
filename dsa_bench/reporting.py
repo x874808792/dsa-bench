@@ -117,9 +117,15 @@ def render(r, verbose=False):
                 lines.append(
                     f"  共享控制阶段 {name}: n={values['count']} mean={fmt(values['mean'])} p95={fmt(values['p95'])} ms"
                 )
-        lines.append(
-            f"  K 未关联={trace.get('unlinked_k_samples', 0)} 歧义={trace.get('ambiguous_k_samples', 0)}"
-        )
+        if "mooncake-receive" in trace.get("scenarios", {}):
+            g = trace["scenarios"]["mooncake-receive"]
+            lines.append(
+                f"  逻辑请求={trace['logical_requests']} READ 次数={g['read_call_count']} 请求状态={g['status_counts']}"
+            )
+        else:
+            lines.append(
+                f"  K 未关联={trace.get('unlinked_k_samples', 0)} 歧义={trace.get('ambiguous_k_samples', 0)}"
+            )
         if verbose:
             lines.append("  Rank trace: " + json.dumps(trace["per_rank"]))
         lines.append(trace["note"])
@@ -158,6 +164,15 @@ def save_csv(path, r):
     for scenario, group in r.get("kv_trace", {}).get("scenarios", {}).items():
         prefix = f"trace.{scenario}"
         row[f"{prefix}.status"] = group["status"]
+        if scenario == "mooncake-receive":
+            for key in (
+                "read_call_count",
+                "metadata_cache_hits",
+                "metadata_cache_misses",
+                "cached_metadata_requests",
+                "cold_metadata_requests",
+            ):
+                row[f"{prefix}.{key}"] = group[key]
         for source, size in group["bytes"].items():
             row[f"{prefix}.bytes.{source}"] = size
         for field in ("spans_ms", "profile_us", "bandwidth_GB_s"):

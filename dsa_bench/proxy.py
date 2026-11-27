@@ -39,7 +39,14 @@ class Pool:
 
 
 def create_app(
-    routes, public_url, timeout=600, transport=None, *, connector="kvaf", mode="barrier"
+    routes,
+    public_url,
+    timeout=600,
+    transport=None,
+    *,
+    connector="kvaf",
+    mode="barrier",
+    trace_route=None,
 ):
     if connector not in ("kvaf", "mooncake") or mode not in ("barrier", "lb"):
         raise ValueError("invalid proxy mode")
@@ -48,9 +55,7 @@ def create_app(
         for r in ("prefill", "decode")
     ):
         raise ValueError("nonempty distinct backend endpoints required")
-    if (mode == "barrier" or connector == "kvaf") and len(routes["prefill"]) != len(
-        routes["decode"]
-    ):
+    if mode == "barrier" and len(routes["prefill"]) != len(routes["decode"]):
         raise ValueError("paired routing requires equal P/D endpoint counts")
     pending = {}
     p_pool = Pool(len(routes["prefill"]))
@@ -81,7 +86,7 @@ def create_app(
         result = {
             "policy": "explicit-endpoint-rank"
             if mode == "barrier"
-            else ("least-inflight-pair" if connector == "kvaf" else "least-inflight"),
+            else "least-inflight",
             "connector": connector,
             "backend_rank_headers": False,
             "mode": mode,
@@ -109,6 +114,11 @@ def create_app(
         r = await app.state.client.get(routes["decode"][0] + "/v1/models")
         r.raise_for_status()
         return r.json()
+
+    def release_prefill(entry):
+        if entry["p_reserved"]:
+            p_pool.release(entry["p"])
+            entry["p_reserved"] = False
 
     @app.post("/v1/metaserver")
     async def metadata(request: Request):
@@ -143,6 +153,9 @@ def create_app(
                     if not entry["failure"].done():
                         entry["failure"].set_result(exc)
                     raise
+                finally:
+                    if mode == "lb":
+                        release_prefill(entry)
 
             entry["task"] = asyncio.create_task(prefill())
         try:
@@ -197,7 +210,7 @@ def create_app(
         if external in pending:
             raise HTTPException(409, "duplicate request")
         d = d_pool.acquire(fixed)
-        p = p_pool.acquire(d if connector == "kvaf" or fixed is not None else None)
+        p = p_pool.acquire(fixed)
         headers = {"X-Request-Id": rid}
         if request.headers.get("Authorization"):
             headers["Authorization"] = request.headers["Authorization"]
@@ -205,6 +218,7 @@ def create_app(
         entry = dict(
             payload=copy.deepcopy(payload),
             p=p,
+            p_reserved=True,
             d=d,
             headers=headers,
             barrier=barrier,
@@ -242,6 +256,15 @@ def create_app(
                 meta = response.json().get("kv_transfer_params")
                 if not meta or not meta.get("do_remote_prefill"):
                     raise ValueError("P did not return remote KV metadata")
+                if mode == "lb":
+                    release_prefill(entry)
+                if trace_route is not None:
+                    trace_route(
+                        "proxy_route",
+                        request_id=rid,
+                        remote_request_id=meta.get("remote_request_id"),
+                        remote_engine_id=meta.get("remote_engine_id"),
+                    )
                 payload["kv_transfer_params"] = dict(meta)
                 if barrier:
                     payload["kv_transfer_params"]["benchmark_barrier"] = barrier
@@ -295,7 +318,7 @@ def create_app(
                     await asyncio.gather(entry["task"], return_exceptions=True)
                 entry["failure"].cancel()
                 pending.pop(external, None)
-                p_pool.release(p)
+                release_prefill(entry)
                 d_pool.release(d)
 
         return StreamingResponse(

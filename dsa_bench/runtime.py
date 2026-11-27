@@ -90,6 +90,10 @@ def configure(vllm_config):
     if not path:
         return
     c, runtime = service_config(path)
+    if c["scenario"] == "mooncake-lb":
+        from .mooncake.runtime import configure as configure_trace
+
+        configure_trace(runtime)
     if "decode-main-read" in trace_scenarios(runtime["kv_trace"]):
         if not getattr(vllm_config.model_config, "enforce_eager", False):
             raise ValueError(
