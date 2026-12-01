@@ -621,6 +621,27 @@ transfer_us 不是纯网卡线速时间；它包含软件提交和完成等待�
 
 K/D 关联使用 `(region_id, region_epoch, source_id, sequence, mr_id)`：内存区域及其代次、源标识、操作序号、注册内存标识。**不能用 K 本地 batch 编号等于 D batch 编号来关联。** 缺字段、一个标识对应多个请求、日志冲突或字节数不一致时，记录未关联/歧义，排除出该 case。
 
+#### KVAF 元数据和 READ 前地址准备
+
+在 P、D 的 KVAF 框架环境安装可选探针。先检查，再安装：
+
+```bash
+dsa-bench install --ascend-root "$ASCEND_SRC" --connector kvaf --kvaf-metadata --check
+dsa-bench install --ascend-root "$ASCEND_SRC" --connector kvaf --kvaf-metadata
+```
+
+沿用现有 session 和 trace.mode（pd-main-store、pd-npu-receive 或二者），重启 P、D 后采集新请求。用同一 case 的 P/D JSONL 运行 report。K 侧沿用原有 build_us。安装器检查源代码位置，restore 使用原有备份机制。
+
+| 指标 | 边界 |
+|---|---|
+| P_METADATA_RPC | P 端按 op 计控制 RPC 往返，含连接、序列化和对端处理。request_bytes / response_bytes 是实际序列化消息体大小，不含帧头。配对 pull 单列为 pull_pair，计一次 RPC，包含 D 执行 Pull 的等待。 |
+| D_METADATA_HANDLER | D 收到并解码后，到 dispatch 返回。hello/register 单列在 deployment，按本次部署 session 汇总已捕获的调用；D 探针启用前的初始化调用可能只有 P 侧记录。 |
+| D_PULL_PLAN | D 拿到请求和锁后，查层布局、选接收槽、构造 block tables 到 plan_layer 完成。两条路径共享。 |
+| D_CPU_PULL_PREPARE | D 从处理本批主 KV block 到准备好可提交的 CpuPullTransfer，包含 PREPARE_PUT、DDR 传输段和目标偏移计算。 |
+| D_NPU_PULL_PREPARE | D 从选择 HBM batch 到构造三个地址/长度参数张量返回。统计 Host 时间，无额外设备同步。 |
+
+metadata.operations 给出单次操作分布，metadata.per_request_sum 对各请求的有效耗时累计后取分位数，count 是有有效样本的请求数。plan 成功返回的 job 关联后续控制调用；缺失或歧义的 job 不进入请求统计。RPC、handler、计划和 READ 准备可能嵌套，请分别比较。旧日志无法补算所缺边界。
+
 #### D 每请求接收耗时 `kv_receive_total_ms`
 
 在 `kvaf-lb` 或 `kvaf-barrier` 启用 `pd-main-store`、`pd-npu-receive` 任一项即可采集此指标。起点是 D worker 在 `start_load_kv` 为本请求首次进入接收注册（seed）；终点是所有必需层、分块和成员满足完成条件、DDR 目录及 HBM 尾块就绪，成功发布给 Decode。一个 worker 的一次请求产生一个毫秒值。计时包含两端之间的准备、等待及重叠传输，结束于全局 barrier 释放之前。

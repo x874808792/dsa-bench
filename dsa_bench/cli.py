@@ -55,6 +55,7 @@ def parser():
                 action="store_true",
                 help="install verified Mooncake LB trace probes",
             )
+            s.add_argument("--kvaf-metadata", action="store_true", help="install KVAF PD metadata trace probes")
             s.add_argument("--restore", action="store_true")
     return p
 
@@ -78,7 +79,7 @@ def main(argv=None):
             if a.kvaf_root:
                 from .install_kvaf import install_kvaf
 
-                if a.connector or a.mooncake_trace:
+                if a.connector or a.mooncake_trace or a.kvaf_metadata:
                     raise ValueError("--connector applies only to --ascend-root")
                 print(install_kvaf(a.kvaf_root, restore=a.restore, check=a.check))
             else:
@@ -91,6 +92,7 @@ def main(argv=None):
                         restore=a.restore,
                         check=a.check,
                         mooncake_trace=a.mooncake_trace,
+                        kvaf_metadata=a.kvaf_metadata,
                     )
                 )
             return 0

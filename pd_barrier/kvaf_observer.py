@@ -106,6 +106,9 @@ def attach_receiver(receiver, rank):
     mode = c.get("kv_trace", "off")
     selected = trace_scenarios(mode)
     sink = Sink(c["trace_dir"], "D", rank) if selected else None
+    from .metadata_trace import setup
+    if sink is not None:
+        setup("D", rank, sink)
     last_snapshot = None
 
     def publish():
@@ -354,7 +357,8 @@ def attach_sender(sender, rank):
         ("pd-main-store", "pd-npu-receive")
     ):
         return
-    sink = Sink(c["trace_dir"], "P", rank)
+    from .metadata_trace import sinks
+    sink = sinks.get("P") or Sink(c["trace_dir"], "P", rank)
     original = sender.executor.submit
 
     def submit(fn, *args, **kwargs):

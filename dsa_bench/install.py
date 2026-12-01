@@ -112,12 +112,17 @@ def patched(text, kind):
     return result
 
 
-def install(root, connector, *, restore=False, check=False, mooncake_trace=False):
+def install(root, connector, *, restore=False, check=False, mooncake_trace=False, kvaf_metadata=False):
     root = Path(root).resolve()
     manifest = root / ".dsa-bench-install.json"
     previous = json.loads(manifest.read_text()) if manifest.exists() else {}
     changes = []
     paths = [PLATFORM] + ([CONNECTOR] if connector == "kvaf" else [])
+    from . import metadata_patch
+    metadata_paths = [metadata_patch.BASE + n for n in metadata_patch.EDITS] if kvaf_metadata else []
+    if metadata_paths and connector != "kvaf":
+        raise ValueError("--kvaf-metadata requires --connector kvaf")
+    paths.extend(metadata_paths)
     if mooncake_trace:
         from .mooncake.patch import CONNECTOR as moon_connector, instrument
 
@@ -142,7 +147,11 @@ def install(root, connector, *, restore=False, check=False, mooncake_trace=False
             if sha(new) != item["before"]:
                 raise ValueError("backup checksum mismatch")
         else:
-            if mooncake_trace and rel == moon_connector:
+            if rel in metadata_paths:
+                if rel in previous and sha(text) == previous[rel]["after"]:
+                    continue
+                new = metadata_patch.instrument(path, text)
+            elif mooncake_trace and rel == moon_connector:
                 if rel in previous and sha(text) == previous[rel]["after"]:
                     continue
                 new = instrument(path, text)

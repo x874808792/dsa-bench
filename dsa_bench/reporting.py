@@ -91,6 +91,11 @@ def render(r, verbose=False):
         lines.append(
             f"KV trace: {trace['status']} | 覆盖 {trace['coverage']} | 丢事件 {trace['dropped_events_reported']}"
         )
+        for scope, label in (("operations", "逐操作"), ("per_request_sum", "每请求累计")):
+            for name, value in trace.get("metadata", {}).get(scope, {}).items():
+                lines.append(f"  KV 元数据 {label} {name}: n={value['count']} "
+                             f"mean={fmt(value['mean'])} p50={fmt(value['p50'])} "
+                             f"p95={fmt(value['p95'])} p99={fmt(value['p99'])}")
         if v := trace.get("kv_receive_total_ms"):
             lines.append(
                 f"  D 每请求 kv_receive_total_ms: n={v['count']} mean={fmt(v['mean'])} "
@@ -159,6 +164,10 @@ def save_csv(path, r):
         "decode_window_tps": perf.get("global_decode_tps"),
         "mtp_acceptance": perf.get("mtp_acceptance") if perf else mtp.get("acceptance"),
     }
+    for scope in ("operations", "per_request_sum"):
+        for metric, values in r.get("kv_trace", {}).get("metadata", {}).get(scope, {}).items():
+            for stat, value in values.items():
+                row[f"trace.metadata.{scope}.{metric}.{stat}"] = value
     for stat, value in r.get("kv_trace", {}).get("kv_receive_total_ms", {}).items():
         row[f"trace.kv_receive_total_ms.{stat}"] = value
     for scenario, group in r.get("kv_trace", {}).get("scenarios", {}).items():

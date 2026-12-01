@@ -7,6 +7,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from .metrics import stats
+from .metadata_report import summarize as summarize_metadata
 from .trace_modes import TRACE_SCENARIOS, trace_scenarios
 
 IDENTITY = ("region_id", "region_epoch", "source_id", "sequence", "mr_id")
@@ -351,6 +352,7 @@ def summarize_trace(paths, case_id=None, modes=None):
         "matched_events": count,
         "kv_receive_total_ms": stats([r["kv_receive_total_ms"] for r in request_rows]),
         "receive_requests": request_rows,
+        "metadata": summarize_metadata(rows, case_id, selected),
         "unmatched_events": unmatched,
         "coverage": sorted(coverage),
         "invalid_lines_or_intervals": invalid,
