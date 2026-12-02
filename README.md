@@ -1,6 +1,6 @@
 # dsa-bench：昇腾推理与 KV 传输性能测试
 
-本工具用于测试 vLLM-Ascend 的推理性能：既可以测试 Prefill 和 Decode 在一起运行的服务，也可以测试二者分别部署的服务；使用 KVAF 时，还可以分阶段观察 KV cache 的传输耗时。
+本工具用于测试 vLLM-Ascend 的推理性能：既可以测试 Prefill 和 Decode 在一起运行的服务，也可以测试二者分别部署的服务；使用 Mooncake 或 KVAF 做 PD 分离时，还可以记录 KV 从哪里读、传了多少字节、何时能开始 Decode。
 
 ## 目录
 
@@ -20,7 +20,11 @@
 14. [完整配置项参考](#reference)
 15. [适配范围、测试与代码位置](#compatibility)
 
-**第一次使用建议：先选一个场景，按该章节跑通 8Ki 输入、128 输出的小测试，再增加输入长度和负载。** 当前代码通过 CPU 自动化测试，但尚未在本开发环境完成 A5/K5 实机验收；文档中的命令不是实测性能承诺。
+常用入口：[定长混部配置](#native-fixed) · [变长混部与计划回放](#native-varlen) · [两种 LB 配置](#lb-configs) · [两种 Barrier 配置](#barrier) · [实测结果怎么读](#measured-examples)
+
+第一次部署时，在客户端安装 benchmark，然后用 `init` 生成所选场景的 YAML。在 YAML 里填写真实模型名和端口。PD 分离还需要执行 `prepare`，并在 proxy 所在机器启动本场景的附加服务。模型和 P/D 服务仍由你现有的 launcher 启动。最后运行 `doctor` 和 `run`。下面各章给出了这些步骤的具体命令。
+
+第一次使用可以从 8192 个输入 token、128 个输出 token 开始。先确认请求成功、Rank 路由和采集结果符合预期，再增加输入长度和并发。
 
 <a id="terms"></a>
 ## 1. 先认识术语和机器分工
@@ -152,12 +156,14 @@ python3 -c 'import dsa_bench,pd_barrier; print(dsa_bench.__file__); print(pd_bar
 
 这里的“插拔式”指：从 benchmark 安装补丁到现有源码，可以检查和卸载，**不要求切换 vLLM/KVAF 到专门的 benchmark 分支**。它不等于运行中的进程可以热加载、热卸载。
 
-### 4.1 vLLM-Ascend：两处入口，功能在 benchmark 包中
+### 4.1 vLLM-Ascend 的基础入口和可选探针
 
 | 文件 | 安装内容 | 实际效果 |
 |---|---|---|
 | `vllm_ascend/platform.py` | 在 `_setup_worker_and_scheduler` 插入配置入口 | barrier 时选择适配的 Scheduler；启用 Decode trace 时检查 eager 配置 |
 | `vllm_ascend/distributed/kv_transfer/kvaf/pd/connector.py` | 在 `bind_pd_backend` 插入 observer 入口，仅 KVAF 安装 | 记录 P/D 事件、容量信息，并在需要时包装 KVAF 调用 |
+| KVAF PD 下的 `sender.py`、`control.py`、`receiver.py`、`transfer.py` | `--kvaf-metadata` 安装控制调用和地址准备探针 | P 记录往返，D 记录处理、计划和 Pull 准备 |
+| Mooncake connector | D 上使用 `--mooncake-trace` | 记录请求接收窗口和 READ 任务 |
 
 没有直接修改 vLLM Core 源码；barrier 在运行时选择 benchmark 提供的 Scheduler 适配类。KVAF observer 包装现有方法，不替换整个 PDKVWorker。Decode trace 使用事件计时，不修改 Decode READ 算子实现。
 
@@ -185,8 +191,8 @@ Mooncake barrier 改为 `--connector mooncake`，只接入 platform；D 必需�
 沿用 KVAF 已有的 build/post/CQ/total 计时，不改变传输协议、wire ABI 或 READ 算法。新增标识用于把 K 的日志对应到 D 的请求、层和片段。
 
 ```bash
-dsa-bench install --kvaf-root /path/to/KVAF-Devlop --check
-dsa-bench install --kvaf-root /path/to/KVAF-Devlop
+dsa-bench install --kvaf-root /path/to/KVAF-Develop --check
+dsa-bench install --kvaf-root /path/to/KVAF-Develop
 ```
 
 安装器先在临时目录验证补丁，再写回这三个文件。重复执行不会重复打补丁；原文件内容保存在 `.dsa-bench-kvaf-install.json`，请保留。需要本机有 `git` 命令，但不要求特定分支名。
@@ -302,6 +308,24 @@ dsa-bench init --scenario native-apc --config runs/native/bench.yaml
 # 编辑 model、tokenizer、topology.mixed，确认 DP、TP 和端口
 ```
 
+<a id="native-fixed"></a>
+下面是一份定长配置。示例服务的两个 Rank 分别监听 8090、8091。如果混部服务只暴露一个可按 Rank 路由的端口，按第 5.2 节填写 `url` 和 `routing: header`。
+
+```yaml
+version: 1
+scenario: native-apc
+model: glm
+tokenizer: /home/models/glm5-mtp-4l
+topology:
+  mixed: {host: 141.62.38.24, port: 8090, dp: 2, tp: 1}
+data: {source: synthetic}
+test:
+  input: [8192]
+  output: [128]
+  batch: [1]
+trace: {mode: 'off'}
+```
+
 3. 不需要 benchmark proxy/coordinator，不需要安装 barrier hook。依次运行：
 
 ```bash
@@ -321,15 +345,18 @@ dsa-bench run --config runs/native/bench.yaml --input 131072 --output 1024 --bat
 
 这对应总请求数 256/512，长输入需要较多客户端 RAM、结果磁盘和服务缓存空间。若 warmup 建立的前缀被驱逐，增加 timeout 不能解决缓存容量问题。
 
+<a id="native-varlen"></a>
 ### 混部变长输入与变长输出
 
-复制 `examples/native-apc-varlen.yaml` 为 `bench-varlen.yaml`，修改服务地址、DP、模型长度上限及数据路径。数据路径相对配置文件解析。JSONL 每行可使用 `{"sample_id":"q1","text":"完整输入"}` 或 `{"sample_id":"q2","prompt_token_ids":[101,202]}`。文本用本地 tokenizer 编码，不自动加聊天模板。允许相同首 token。缺少 sample_id 时以文件行号标识，显式 ID 使用唯一非空字符串。
+场景名仍用 `native-apc`。复制 [完整变长配置](examples/native-apc-varlen.yaml) 为 `bench-varlen.yaml`，修改服务地址、DP、模型长度上限及数据路径。数据路径相对配置文件解析。JSONL 每行可使用 `{"sample_id":"q1","text":"完整输入"}` 或 `{"sample_id":"q2","prompt_token_ids":[101,202]}`。文本用本地 tokenizer 编码，不自动加聊天模板。允许相同首 token。缺少 sample_id 时以文件行号标识，显式 ID 使用唯一非空字符串。
 
-`length_policy: preserve` 保留每条输入原长。配置中删除固定的 test.input 和 test.output。先过滤输入长度加 output_range.max 超过 max_model_len 的行，然后按 dataset_seed 无放回抽取 DP × batch 条。分别使用独立随机流选样、逐样本在闭区间均匀抽输出长度、洗牌后每 rank 等量分配。相同数据、文件顺序、分词结果、配置与实现产生相同计划。不同 seed 可产生不同组合。repeat 重复同一负载，每次执行生成新 salt。
+`length_policy: preserve` 保留每条输入原长。配置中删除固定的 test.input 和 test.output。例如 DP=2、batch=4，需要 8 条不同样本。先保留能放下「原输入 + 最长目标输出」的行，再按 dataset_seed 抽出 8 条。每条单独抽一个目标输出长度，最后打乱顺序，每个 Rank 分到 4 条。相同数据、文件顺序、分词结果、配置与实现产生相同计划。不同 seed 可产生不同组合。repeat 重复同一负载，每次执行生成新 salt。
 
 ```bash
+mkdir -p plans
 dsa-bench plan --config bench-varlen.yaml --batch 16 --out plans/bs16.jsonl
 dsa-bench run --config bench-varlen.yaml --verbose
+dsa-bench run --config bench-varlen.yaml --batch 1,2,4 --verbose
 dsa-bench run --config bench-varlen.yaml --dataset-seed 2027 --verbose
 dsa-bench run --config bench-varlen.yaml --batch 16 --replay-plan plans/bs16.jsonl --verbose
 ```
@@ -357,6 +384,60 @@ dsa-bench services status --config runs/kvaf-lb/bench.yaml
 在 `proxy.url` 对应机器上启动服务。默认监听 `0.0.0.0`，url 填其它节点能访问的地址，不能把跨机器回调地址写成 127.0.0.1。
 
 LB 只启动 proxy，不启动 barrier coordinator。关闭 trace 的 Mooncake LB 无需框架补丁；KVAF LB 的 `trace.mode: off` 也无需 observer。**开启 KVAF trace 时，再执行第 9 节的 hook、环境变量和同步步骤。**
+
+<a id="lb-configs"></a>
+下面两份 YAML 分别保存到各自运行目录的 `bench.yaml`。初次部署先测推理。要开 trace，先修改 YAML 的 `trace`，再做 prepare 和服务部署。
+
+**KVAF LB**。每个 P 的 KVAF 连接配置要能找到全部候选 D。proxy 先联系 D 建立接收关系，再由 P 完成 Prefill。
+
+```yaml
+version: 1
+scenario: kvaf-lb
+model: glm
+tokenizer: /home/models/glm5-mtp-4l
+topology:
+  prefill: {host: 141.62.38.12, port: 8090, dp: 2, tp: 1}
+  decode: {host: 141.62.38.24, port: 8090, dp: 2, tp: 1}
+proxy: {url: http://141.62.38.24:1999}
+data: {source: synthetic}
+test:
+  input: [8192]
+  output: [128]
+  concurrency: [2]
+  requests: 2
+trace: {mode: 'off'}
+```
+
+**Mooncake LB**。先由 P 做 Prefill，proxy 再把传输描述随请求交给 D。沿用自己的 Mooncake 服务启动参数。以下配置放在 `runs/mooncake-lb/bench.yaml`。
+
+```yaml
+version: 1
+scenario: mooncake-lb
+model: glm
+tokenizer: /home/models/glm5-mtp-4l
+topology:
+  prefill: {host: 141.62.38.12, port: 8090, dp: 2, tp: 1}
+  decode: {host: 141.62.38.24, port: 8090, dp: 2, tp: 1}
+proxy: {url: http://141.62.38.24:1999}
+data: {source: synthetic}
+test:
+  input: [8192]
+  output: [128]
+  concurrency: [2]
+  requests: 2
+trace: {mode: 'off'}
+```
+
+```bash
+CFG=runs/mooncake-lb/bench.yaml
+dsa-bench prepare --config "$CFG"
+dsa-bench services start --config "$CFG"
+# P、D 就绪后执行
+dsa-bench doctor --config "$CFG"
+dsa-bench run --config "$CFG" --concurrency 2 --requests 2 --verbose
+```
+
+示例中两套部署共用 proxy 端口 1999。切换实验时先用原配置执行 `dsa-bench services stop --config "$CFG"`，或为新实验分配空闲端口。
 
 ### 7.2 启动原生 P/D 服务
 
@@ -425,6 +506,34 @@ dsa-bench prepare --config runs/kvaf-barrier/bench.yaml
 ```
 
 `prepare` 生成 `.bench/deployment.json`（配置标识）、`.bench/barrier.token`（协调服务凭据）、`.bench/k-trace.env`（K 采集环境）。它不启动 vLLM，也不改变已有 token/session。
+
+**Mooncake Barrier** 使用下面的配置。保存到 `runs/mooncake-barrier/bench.yaml` 后，执行本节相同的 prepare、同步和启动步骤，D 的框架补丁选择 `--connector mooncake`。
+
+```yaml
+version: 1
+scenario: mooncake-barrier
+model: glm
+tokenizer: /home/models/glm5-mtp-4l
+topology:
+  prefill: {host: 141.62.38.12, port: 8090, dp: 2, tp: 1}
+  decode: {host: 141.62.38.24, port: 8090, dp: 2, tp: 1}
+proxy: {url: http://141.62.38.24:1999}
+barrier: {url: http://141.62.38.24:1998}
+data: {source: synthetic}
+test:
+  input: [8192]
+  output: [128]
+  batch: [1]
+trace: {mode: 'off'}
+```
+
+服务就绪后运行：
+
+```bash
+CFG=runs/mooncake-barrier/bench.yaml
+dsa-bench doctor --config "$CFG"
+dsa-bench run --config "$CFG" --input 8192 --output 128 --batch 1 --verbose
+```
 
 ### 8.3 同步到 P/D，并安装 hook
 
@@ -500,9 +609,18 @@ trace:
 
 **Decode trace 当前只支持 eager 诊断，不能采集图回放。** 图回放不逐次经过 Python 包装器，不能把图捕获时的一次事件冒充每一步 Decode；本版会明确拒绝图模式。启用场景 3 会改变运行方式，因此不能把这轮 TPOT 当作图模式正式性能。
 
-### 9.2 安装并重启
+Mooncake LB 单独使用 `trace.mode: mooncake-receive`。安装位置、采集步骤见第 11 节的 Mooncake 小节。Native APC（含变长）和 Mooncake Barrier 使用 `off`。
 
-1. P/D 都安装本版本 benchmark 和第 4 节的 vLLM hook。
+### 9.2 KVAF 安装并重启
+
+1. P/D 都安装本版本 benchmark 和第 4 节的 vLLM hook。要看 P/D 元数据往返和 D 侧地址准备，在预检和安装两条命令中都加 `--kvaf-metadata`。用 vLLM 的启动 Python 执行以下命令可以定位源码，避免把插件启动日志混入路径。
+
+   ```bash
+   ASCEND_SRC=$(python3 -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("vllm_ascend").origin).resolve().parents[1])')
+   dsa-bench install --ascend-root "$ASCEND_SRC" --connector kvaf --kvaf-metadata --check
+   dsa-bench install --ascend-root "$ASCEND_SRC" --connector kvaf --kvaf-metadata
+   ```
+
 2. 包含 `pd-main-store` 时，在 K 构建环境安装 KVAF 补丁，重新编译、部署。
 3. 修改 YAML 后执行 `prepare`，同步 YAML 与 `.bench/deployment.json` 到 P/D；barrier 还需相同 token。
 4. P/D 启动 shell 导出 `DSA_BENCH_CONFIG`；包含场景 3 时加入 `--enforce-eager`，重启 P/D。
@@ -521,15 +639,28 @@ source /path/to/k-trace.env
 
 P/D JSONL 位于 `trace.directory/<session_id>/`；session_id 可在 deployment.json 查看。K 数据在 CPU 服务 stderr 日志中。把对应实验文件收集到客户端，按节点分目录，避免覆盖同名文件：
 
-```bash
-mkdir -p collected/P collected/D collected/K0 collected/K1
-# 将 P/D JSONL 和各 K 服务日志复制到对应目录；尽量只收集本轮部署的数据
+下面以 KVAF LB 为例，在 D 节点汇总刚结束的 case。先把 `RESULT` 设成 run 回显的那条 `summary.json` 的绝对路径。`CFG` 使用这轮的配置，`TRACE_ROOT` 改为配置里的 `trace.directory`。示例假设 P、D 的目录结构相同，SSH 能看到服务容器写出的文件。
 
-dsa-bench report results/<run-id> --trace-path collected --verbose
-dsa-bench report results/<run-id> --trace-path collected --json > report-with-trace.json
+```bash
+CASE_DIR=$(dirname "${RESULT:?请先设置本轮 summary.json 路径}")
+COLLECT="$CASE_DIR/collected"
+SESSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["session_id"])' \
+  "$(dirname "$CFG")/.bench/deployment.json")
+TRACE_ROOT=/home/local_kiwi/kvaf_trace/lb-dp2
+mkdir -p "$COLLECT"/{P,D,K0,K1}
+cp "$TRACE_ROOT/$SESSION"/D-*.jsonl "$COLLECT/D/"
+rsync -av --include='P-*.jsonl' --exclude='*' \
+  "root@141.62.38.12:$TRACE_ROOT/$SESSION/" "$COLLECT/P/"
+
+# 将主机名、日志路径替换为本轮真正启动的 K 服务和日志
+scp root@K_HOST_0:/path/to/kserver_27997.log "$COLLECT/K0/"
+scp root@K_HOST_1:/path/to/kserver_27997.log "$COLLECT/K1/"
+
+dsa-bench report "$RESULT" --trace-path "$COLLECT" --verbose
+dsa-bench report "$RESULT" --trace-path "$COLLECT" --json > "$CASE_DIR/report-with-trace.json"
 ```
 
-把 `results/<run-id>` 换为 run 命令生成的实际目录。`report` 重新汇总，不重新推理，也不覆盖旧 summary/CSV；用上面的重定向保存补齐 K 日志后的 JSON。运行时 CSV 只包含当时可见的 trace 数据。
+多 K 服务分别收集。分析历史实验时，先从该 case 对应的 D trace 确认 session，避免读到后来重新部署的文件。报告中查看 P/D Rank 覆盖、K 的未关联数和 D/K 入库字节数。`report` 只重新汇总日志，保存的新 JSON 可以和运行时的原始 summary 对照。
 
 ### 9.4 实际如何采集
 
@@ -772,6 +903,34 @@ dsa-bench report results/<run-id>/<case-id>/summary.json --json
 | `TARGET_NOT_MET` | 实际 BS 没有满足目标；保留性能数据并明确标记 |
 | `UNAVAILABLE` / `PARTIAL` | 该项遥测不可用或不完整，不等于整个推理必然失败 |
 
+<a id="measured-examples"></a>
+### 两份实际报告怎么读
+
+| | KVAF Barrier 小测试 | KVAF LB 长输入 |
+|---|---:|---:|
+| P / D 拓扑 | 各 DP2 TP1 | 各 DP2 TP1 |
+| 每请求输入 / 输出 | 8192 / 128 | 131072 / 1024 |
+| 负载与结果 | 每 Rank 目标 BS=1，2/2 成功，TARGET_MET | 全局并发 2、共 2 条，2/2 成功 |
+| 客户端平均 TTFT / TPOT | 798.850 / 18.823 ms | 3758.264 / 18.362 ms |
+| 吞吐 | Scheduler Decode 窗口 105.607 token/s | 客户端输出窗口 107.458 token/s |
+
+Barrier 在放行前看到两个请求都达到 KV Ready，放行后由 Scheduler 验证 BS。LB 的两个请求各落到一个 D Rank，报告只给出客户端观察到的输出速度。上表两列的输入长度、测量窗口都不同，适合用来认识字段。
+
+长输入 LB 的 D 接收窗口平均是 **3392.172 ms/请求**。窗口从 D 建立接收状态到 KV 全部就绪，包含等 P 产出各层 KV 的时间。两条请求共入库 **656 MiB**，D 和 K 各记录 656 MiB，成功关联 128 个 K 批次。另有 **296 MiB** 经 NPU 接收路径。D 每请求累计花 **46.65 ms** 生成 Pull 计划、**20.32 ms** 准备 CPU 路径、**130.29 ms** 准备 NPU 路径。这些操作可能并行。该报告覆盖 D 和 K，要查看 P 发出 plan 到收到回复的往返时间，还需收集同一 session 的 P JSONL。
+
+`report --json` 顶层是列表。只分析一条 case 时可这样读取已合并的数据：
+
+```bash
+dsa-bench report "$RESULT" --trace-path "$COLLECT" --json > report-with-trace.json
+python3 - <<'PY'
+import json
+with open("report-with-trace.json") as f:
+    [case] = json.load(f)
+g = case["kv_trace"]["scenarios"]["pd-main-store"]
+print(g["status"], g["events"].get("K_CPU_PULL", 0), g["bytes"])
+PY
+```
+
 ### 12.2 常见问题
 
 | 现象 | 优先检查 |
@@ -805,8 +964,8 @@ dsa-bench services stop --config /absolute/path/bench.yaml
 dsa-bench install --ascend-root /path/to/vllm-ascend --connector kvaf --restore --check
 dsa-bench install --ascend-root /path/to/vllm-ascend --connector kvaf --restore
 
-dsa-bench install --kvaf-root /path/to/KVAF-Devlop --restore --check
-dsa-bench install --kvaf-root /path/to/KVAF-Devlop --restore
+dsa-bench install --kvaf-root /path/to/KVAF-Develop --restore --check
+dsa-bench install --kvaf-root /path/to/KVAF-Develop --restore
 ```
 
 只安装了 Mooncake hook 时使用 `--connector mooncake`，未安装 K 补丁则不需要 KVAF restore。恢复 K 源码后重新编译、部署，再重启；恢复 Python 后重启 P/D。安装后的人工修改或损坏备份会使恢复被拒绝。
@@ -841,7 +1000,10 @@ dsa-bench install --kvaf-root /path/to/KVAF-Devlop --restore
 | `data.source` | synthetic | synthetic 或 jsonl |
 | `data.path` | 无 | JSONL 文件；jsonl 必填 |
 | `data.text_field` | prompt | 文本字段名；无该字段可读取 text |
-| `data.length_policy` | exact | exact 要求长度相等；truncate 明确允许截短更长行，不补齐短行 |
+| `data.length_policy` | exact | exact 要求长度相等；truncate 明确允许截短更长行，不补齐短行；变长 APC 使用 preserve 保留原长 |
+| `data.dataset_seed / rank_assignment` | 1024 / random_equal_count | 变长 APC 抽样和分配。各 Rank 请求条数相同，token 总量可能不同 |
+| `test.output_range` | 变长必填 | 每条请求在 min 到 max 之间抽取目标输出长度，含两端 |
+| `test.max_model_len` | 变长可取 mixed.max_model_len | 按输入长度加最大输出筛选可用样本 |
 | `data.seed` | 1024 | 合成输入随机种子 |
 | `test.input/output` | [8192]/[1024] | token 长度列表，组合扫描 |
 | `test.batch` | [1] | APC/barrier 每 Rank 目标 BS |
@@ -880,8 +1042,7 @@ python3 -m pytest -q
 python3 -m compileall -q dsa_bench pd_barrier
 ```
 
-本版 CPU 回归测试 118 项通过，另有 3 个 subtests；覆盖五种流程模拟、缓存验证、容量检查、
-MTP 计数、trace 关联及补丁安装/恢复保护。Ruff 检查通过。尚未完成真实 NPU 端到端验证、完整 KVAF 编译及采集开销量化。
+CPU 测试覆盖配置校验、请求流程、变长计划、容量检查、指标聚合及补丁安装和恢复。实机采集覆盖情况以每轮报告为准。
 
 | 位置 | 内容 |
 |---|---|
