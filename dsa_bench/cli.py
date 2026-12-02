@@ -17,7 +17,16 @@ def parser():
     )
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="command", required=True)
-    for name in ("init", "prepare", "doctor", "run", "report", "services", "install"):
+    for name in (
+        "init",
+        "prepare",
+        "doctor",
+        "run",
+        "plan",
+        "report",
+        "services",
+        "install",
+    ):
         s = sub.add_parser(name)
         if name not in ("report", "install"):
             s.add_argument("--config", default="bench.yaml")
@@ -29,6 +38,14 @@ def parser():
             display = s.add_mutually_exclusive_group()
             display.add_argument("--short", action="store_true")
             display.add_argument("--verbose", action="store_true")
+        if name in ("plan", "run"):
+            group = s.add_mutually_exclusive_group()
+            group.add_argument("--dataset-seed", type=int)
+            if name == "run":
+                group.add_argument("--replay-plan", type=Path)
+            else:
+                s.add_argument("--out", type=Path, required=True)
+                s.add_argument("--batch")
         if name == "run":
             for key in ("input", "output", "batch", "concurrency"):
                 s.add_argument("--" + key)
@@ -55,7 +72,11 @@ def parser():
                 action="store_true",
                 help="install verified Mooncake LB trace probes",
             )
-            s.add_argument("--kvaf-metadata", action="store_true", help="install KVAF PD metadata trace probes")
+            s.add_argument(
+                "--kvaf-metadata",
+                action="store_true",
+                help="install KVAF PD metadata trace probes",
+            )
             s.add_argument("--restore", action="store_true")
     return p
 
@@ -137,6 +158,7 @@ def main(argv=None):
             k: getattr(a, k, None)
             for k in (
                 "scenario",
+                "dataset_seed",
                 "input",
                 "output",
                 "batch",
@@ -148,7 +170,25 @@ def main(argv=None):
                 "results",
             )
         }
-        c = load(a.config, overrides if a.command == "run" else None)
+        c = load(a.config, overrides if a.command in ("run", "plan") else None)
+        if a.command == "plan" or getattr(a, "replay_plan", None):
+            if c["data"]["length_policy"] != "preserve" or len(c["test"]["batch"]) != 1:
+                raise ValueError(
+                    "plan/replay requires length_policy: preserve and one batch size (--batch N)"
+                )
+            if a.command == "plan":
+                from . import plan
+
+                header, rows = plan.generate(c, c["test"]["batch"][0])
+                plan.write(a.out, header, rows)
+                print(
+                    json.dumps(
+                        dict(path=str(a.out), **header, ranks=plan.rank_summary(rows)),
+                        indent=2,
+                    )
+                )
+                return 0
+            c["_replay_plan"] = a.replay_plan
         if a.command == "prepare":
             from .runtime import prepare
 

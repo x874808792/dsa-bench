@@ -27,6 +27,24 @@ def render(r, verbose=False):
         ),
         f"正确性: {r.get('status')} | BS: {r.get('batch_status', perf.get('batch_status', 'UNAVAILABLE'))}",
     ]
+    if r.get("plan"):
+        header = r["plan"]
+        lines[1] = (
+            f"Input=原长 Output={header['output_range']} | 每 Rank 目标 BS={r['batch']}"
+        )
+        lines.append(
+            f"dataset_seed={header['dataset_seed']} plan_hash={header['plan_hash']}"
+        )
+        if verbose:
+            lines.append(
+                "Rank  请求数  输入总量  输入最大  目标输出(min/median/max)  实际输出总量  未缓存总量  首token跨度(ms)"
+            )
+            for row in r["ranks"]:
+                lines.append(
+                    f"{row['rank']:>4} {row['requests']:>6} {row['input_sum']:>9} {row['input_max']:>8} "
+                    f"{row['output_min']}/{row['output_median']}/{row['output_max']} "
+                    f"{row['actual_output_sum']} {row['uncached_sum']} {fmt(row['first_token_span_ms'])}"
+                )
     for name, v in r.get("topology", {}).items():
         lines.append(f"{name}: DP{v['dp']} TP{v['tp']} PP{v.get('pp', 1)}（配置声明）")
     if r.get("error"):

@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import httpx
 from .config import endpoints
+from . import plan
 from .data import prepare
 from .client import request
 from .metrics import client_summary, snapshot, mtp_delta
@@ -32,7 +33,7 @@ def target(c, rank):
 
 
 async def plain_case(
-    c, prompts, output, load, case_id, emit, client=None, report_sink=None
+    c, prompts, output, load, case_id, emit, client=None, report_sink=None, planned=None
 ):
     native = c["scenario"] == "native-apc"
     rows = []
@@ -41,6 +42,10 @@ async def plain_case(
     async def execute(http):
         async def one(i, warm=False):
             rank = i // load if native else None
+            target_output = output
+            if planned is not None:
+                rank = planned[i]["target_rank"]
+                target_output = planned[i]["output_tokens"]
             url, route = target(c, rank) if native else (c["proxy"]["url"], {})
             rid = f"{case_id}-" + ("W" if warm else "M") + str(i)
             r = await request(
@@ -48,13 +53,20 @@ async def plain_case(
                 url,
                 c["model"],
                 prompts[i],
-                1 if warm else output,
+                1 if warm else target_output,
                 rid,
                 headers={**api_headers(c), **route},
                 salt=case_id + f"-{i}",
                 timeout=c["test"]["timeout"],
                 token_ids=c["metrics"]["token_ids"],
             )
+            r["input_tokens"] = len(prompts[i])
+            if planned is not None:
+                r.update(
+                    sample_id=planned[i]["sample_id"],
+                    rank_order=planned[i]["rank_order"],
+                    target_output_tokens=1 if warm else target_output,
+                )
             if rank is not None:
                 r["decode_rank"] = rank
                 r["rank_source"] = (
@@ -154,15 +166,24 @@ async def plain_case(
                 )
                 for r in rows
             ]
-            minimum = max(1, len(prompts[0]) - c["apc"]["max_uncached"])
-            valid_hits = all(
-                type(v) is int and minimum <= v <= len(prompts[0]) for v in counts
-            )
-            apc = {
-                "minimum_cached_tokens": minimum,
-                "observed_cached_tokens": counts,
-                "verified": valid_hits,
-            }
+            valid_hits = len(rows) == len(prompts)
+            for row, cached in zip(rows, counts):
+                length = row.get("input_tokens")
+                observed = (
+                    type(cached) is int and length is not None and 0 <= cached <= length
+                )
+                row["uncached_tokens"] = length - cached if observed else None
+                row["apc_verified"] = bool(
+                    observed
+                    and cached > 0
+                    and length - cached <= c["apc"]["max_uncached"]
+                )
+                valid_hits &= row["apc_verified"]
+            apc = {"observed_cached_tokens": counts, "verified": valid_hits}
+            if planned is None:
+                apc["minimum_cached_tokens"] = max(
+                    1, len(prompts[0]) - c["apc"]["max_uncached"]
+                )
             if not valid_hits:
                 valid = False
                 warnings.append(
@@ -236,7 +257,10 @@ async def sweep(c, emit, completed):
     levels = c["test"]["concurrency" if lb else "batch"]
     try:
         for inp, out, level, repeat in product(
-            c["test"]["input"], c["test"]["output"], levels, range(c["test"]["repeat"])
+            c["test"].get("input", [None]),
+            c["test"].get("output", [None]),
+            levels,
+            range(c["test"]["repeat"]),
         ):
             eid = uuid.uuid4().hex
             directory = root / eid
@@ -257,7 +281,7 @@ async def sweep(c, emit, completed):
                 "benchmark_version": "1.0.0",
             }
             emit(
-                f"场景: {c['scenario']} | 模型: {c['model']} | {'全局并发' if lb else '每 Rank 目标 BS'}={level} | {c['data']['source']} | Input={inp} Output={out}"
+                f"场景: {c['scenario']} | 模型: {c['model']} | {'全局并发' if lb else '每 Rank 目标 BS'}={level} | {c['data']['source']} | Input={inp or '原长'} Output={out or c['test'].get('output_range')}"
             )
             for role, r in c["topology"].items():
                 emit(f"  {role}: DP{r['dp']} TP{r['tp']} PP{r['pp']}（配置声明）")
@@ -277,8 +301,28 @@ async def sweep(c, emit, completed):
                         "mixed" if c["scenario"] == "native-apc" else "decode"
                     ]["dp"]
                 )
-                prompts, path, hashes = prepare(c, count, inp, directory)
-                metadata["prompt_sha256"] = hashes
+                planned = None
+                if inp is None:
+                    source = c.get("_replay_plan")
+                    header, planned = (
+                        plan.replay(c, level, source)
+                        if source
+                        else plan.generate(c, level)
+                    )
+                    plan.write(directory / "plan.jsonl", header, planned)
+                    metadata.update(
+                        plan=header,
+                        plan_file="plan.jsonl",
+                        ranks=plan.rank_summary(planned),
+                    )
+                    emit(
+                        f"[PLAN] seed={header['dataset_seed']} hash={header['plan_hash']} "
+                        f"候选 {header['eligible_rows']}/{header['dataset_rows']} | {directory / 'plan.jsonl'}"
+                    )
+                    prompts = [row["prompt_token_ids"] for row in planned]
+                else:
+                    prompts, path, hashes = prepare(c, count, inp, directory)
+                    metadata["prompt_sha256"] = hashes
                 metadata["expected_requests"] = count
                 if c["scenario"].endswith("barrier"):
                     # Reuse runner's directory/epoch contract without exposing legacy CLI/env.
@@ -287,9 +331,20 @@ async def sweep(c, emit, completed):
                     )
                 else:
                     result = await plain_case(
-                        c, prompts, out, level, eid, emit, report_sink=metadata
+                        c,
+                        prompts,
+                        out,
+                        level,
+                        eid,
+                        emit,
+                        report_sink=metadata,
+                        planned=planned,
                     )
                 metadata.update(result)
+                if planned is not None:
+                    metadata["ranks"] = plan.rank_summary(
+                        planned, result.get("requests", [])
+                    )
             except (Exception, asyncio.CancelledError) as exc:
                 metadata.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
                 if isinstance(exc, asyncio.CancelledError):

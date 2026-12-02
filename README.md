@@ -321,6 +321,23 @@ dsa-bench run --config runs/native/bench.yaml --input 131072 --output 1024 --bat
 
 这对应总请求数 256/512，长输入需要较多客户端 RAM、结果磁盘和服务缓存空间。若 warmup 建立的前缀被驱逐，增加 timeout 不能解决缓存容量问题。
 
+### 混部变长输入与变长输出
+
+复制 `examples/native-apc-varlen.yaml` 为 `bench-varlen.yaml`，修改服务地址、DP、模型长度上限及数据路径。数据路径相对配置文件解析。JSONL 每行可使用 `{"sample_id":"q1","text":"完整输入"}` 或 `{"sample_id":"q2","prompt_token_ids":[101,202]}`。文本用本地 tokenizer 编码，不自动加聊天模板。允许相同首 token。缺少 sample_id 时以文件行号标识，显式 ID 使用唯一非空字符串。
+
+`length_policy: preserve` 保留每条输入原长。配置中删除固定的 test.input 和 test.output。先过滤输入长度加 output_range.max 超过 max_model_len 的行，然后按 dataset_seed 无放回抽取 DP × batch 条。分别使用独立随机流选样、逐样本在闭区间均匀抽输出长度、洗牌后每 rank 等量分配。相同数据、文件顺序、分词结果、配置与实现产生相同计划。不同 seed 可产生不同组合。repeat 重复同一负载，每次执行生成新 salt。
+
+```bash
+dsa-bench plan --config bench-varlen.yaml --batch 16 --out plans/bs16.jsonl
+dsa-bench run --config bench-varlen.yaml --verbose
+dsa-bench run --config bench-varlen.yaml --dataset-seed 2027 --verbose
+dsa-bench run --config bench-varlen.yaml --batch 16 --replay-plan plans/bs16.jsonl --verbose
+```
+
+plan 离线运行并展示各 rank 负载。run 在每个 case 的第一条 warmup 前写入 plan.jsonl（首行元数据和 SHA-256，后续每行包含完整 IDs、样本 ID、rank、顺序及输出目标）。复测直接读取计划，可在无原始数据文件的客户端回放。保留相同模型、DP/TP/PP、batch 和输出范围，确保上下文容量容纳计划。plan 和 replay 每次选一个 batch，普通 run 支持 batch 扫描。
+
+每条 warmup 只输出 1 token，全部成功后正式请求使用配对的 rank 和 salt，按各自目标生成并核对 usage。短输出完成后不补请求。每条 replay 单独检查缓存，缺失、零命中或超过 max_uncached 均使 case 验证失败，短于缓存块的输入也可能零命中。summary.json 的 requests 记录逐条观测，ranks 汇总输入负载、目标及实际输出、未缓存量和客户端发送/首 token 跨度。缺失观测记 null。Native APC 的实际设备 BS、满 BS 步数和 Scheduler TPS 仍需服务端观测。相同计划可复现目标负载，实际调度时序可能有差异。
+
 <a id="lb"></a>
 ## 7. 部署和测试：PD 分离 Load Balance
 

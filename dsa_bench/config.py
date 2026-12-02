@@ -40,7 +40,15 @@ FIELDS = {
     },
     "proxy": {"url", "bind"},
     "barrier": {"url", "bind", "token_file"},
-    "data": {"source", "path", "text_field", "seed", "length_policy"},
+    "data": {
+        "source",
+        "path",
+        "text_field",
+        "seed",
+        "length_policy",
+        "dataset_seed",
+        "rank_assignment",
+    },
     "test": {
         "input",
         "output",
@@ -49,6 +57,8 @@ FIELDS = {
         "requests",
         "timeout",
         "repeat",
+        "output_range",
+        "max_model_len",
     },
     "metrics": {"trim", "mtp_urls", "token_ids"},
     "apc": {"max_uncached"},
@@ -147,6 +157,8 @@ def load(path="bench.yaml", overrides=None):
             continue
         if k in ("scenario", "results"):
             c[k] = v
+        elif k == "dataset_seed":
+            c["data"][k] = v
         elif k == "trim":
             c["metrics"]["trim"] = v
         else:
@@ -166,7 +178,46 @@ def load(path="bench.yaml", overrides=None):
         )
     if not lb and any(k in c["test"] for k in ("concurrency", "requests")):
         raise ValueError("APC/barrier use batch, not concurrency/requests")
-    for key in ("input", "output", "concurrency" if lb else "batch"):
+    variable = c["data"]["length_policy"] == "preserve"
+    length_keys = ("input", "output")
+    if variable:
+        if c["scenario"] != "native-apc" or c["data"]["source"] != "jsonl":
+            raise ValueError("preserve requires native-apc and JSONL")
+        if any(
+            k in raw.get("test", {}) or (overrides or {}).get(k) is not None
+            for k in length_keys
+        ):
+            raise ValueError("remove fixed input/output when using preserve")
+        for key in length_keys:
+            del c["test"][key]
+        length_keys = ()
+        limits = c["test"].get("output_range")
+        if not isinstance(limits, dict) or set(limits) != {"min", "max"}:
+            raise ValueError("output_range requires min and max")
+        if positive(limits["min"], "output min") > positive(
+            limits["max"], "output max"
+        ):
+            raise ValueError("output_range min exceeds max")
+        role_limit = c["topology"].get("mixed", {}).get("max_model_len")
+        limit = positive(c["test"].get("max_model_len", role_limit), "max_model_len")
+        if limits["max"] >= limit or (role_limit is not None and limit > role_limit):
+            raise ValueError("invalid context budget for output_range")
+        c["test"]["max_model_len"] = limit
+        if type(c["data"].setdefault("dataset_seed", 1024)) is not int:
+            raise ValueError("dataset_seed requires an integer")
+        if (
+            c["data"].setdefault("rank_assignment", "random_equal_count")
+            != "random_equal_count"
+        ):
+            raise ValueError("unsupported rank_assignment")
+    elif (
+        "output_range" in c["test"]
+        or "max_model_len" in c["test"]
+        or "dataset_seed" in c["data"]
+        or "rank_assignment" in c["data"]
+    ):
+        raise ValueError("variable-length options require length_policy: preserve")
+    for key in (*length_keys, "concurrency" if lb else "batch"):
         c["test"][key] = sequence(c["test"][key], key)
     for key in ("repeat", *(["requests"] if lb else [])):
         positive(c["test"][key], key)
@@ -219,7 +270,11 @@ def load(path="bench.yaml", overrides=None):
             )
         if "max_model_len" in r:
             positive(r["max_model_len"], "max_model_len")
-            if max(c["test"]["input"]) + max(c["test"]["output"]) > r["max_model_len"]:
+            if (
+                not variable
+                and max(c["test"]["input"]) + max(c["test"]["output"])
+                > r["max_model_len"]
+            ):
                 raise ValueError("input + output exceeds declared max_model_len")
     if c["scenario"] != "native-apc":
         c["proxy"]["url"] = url(c["proxy"].get("url", "http://127.0.0.1:1999"))
@@ -233,8 +288,8 @@ def load(path="bench.yaml", overrides=None):
                 raise ValueError("verified barrier adapter requires TP=PP=1")
     if c["data"]["source"] not in ("synthetic", "jsonl"):
         raise ValueError("data.source must be synthetic or jsonl")
-    if c["data"]["length_policy"] not in ("exact", "truncate"):
-        raise ValueError("length_policy must be exact or truncate")
+    if c["data"]["length_policy"] not in ("exact", "truncate", "preserve"):
+        raise ValueError("length_policy must be exact, truncate or preserve")
     if c["data"]["source"] == "jsonl" and not c["data"].get("path"):
         raise ValueError("data.path required for jsonl")
     selected = trace_scenarios(c["trace"]["mode"])
