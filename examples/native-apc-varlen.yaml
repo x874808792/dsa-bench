@@ -4,21 +4,20 @@ model: glm
 tokenizer: /home/models/GLM-5.3-w4a4c8-mxfp4
 topology:
   mixed:
-    url: http://141.62.38.24:9000
+    url: http://141.62.38.24:8090
     routing: header
-    dp: 8
+    dp: 4
     tp: 1
 data:
   source: jsonl
-  path: ./datasets/prompts.jsonl
+  path: ./token_datasets/A_random_no_prefix.jsonl
   text_field: text
   length_policy: preserve
   dataset_seed: 1024
-  rank_assignment: random_equal_count
 test:
-  batch: [16]
-  output_range: {min: 256, max: 1024}
-  max_model_len: 133120
+  rank_token_budget: 1000000  # example logical budget; calibrate on the deployment
+  output_range: {min: 512, max: 1024}
+  max_model_len: 526336
   timeout: 7200
 apc:
   max_uncached: 512

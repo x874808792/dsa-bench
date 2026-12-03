@@ -3,6 +3,7 @@
 import json
 import math
 import re
+import httpx
 from pd_barrier.metrics import percentile
 
 
@@ -27,6 +28,14 @@ def client_summary(rows, trim=0.1):
         "observation_window": observations,
         "source": "client_sse_and_usage",
         "successful": len(ok),
+        "mean_input_tokens": (
+            sum(r["usage"]["prompt_tokens"] for r in ok) / len(ok)
+            if ok and all("prompt_tokens" in r["usage"] for r in ok)
+            else None
+        ),
+        "mean_output_tokens": sum(r["usage"]["completion_tokens"] for r in ok) / len(ok)
+        if ok
+        else None,
         "failed": len(rows) - len(ok),
         "duration_seconds": duration,
         "output_tps": sum(r["usage"]["completion_tokens"] for r in ok) / duration
@@ -87,6 +96,40 @@ def parse_mtp(text):
     for key, v in grouped.items():
         result.setdefault(key, v)
     return result
+
+
+async def preemption_snapshot(client, urls):
+    """Optional exporter-wide counters; missing/reset series are unknown."""
+    counters = {}
+    seen = set()
+    for url in urls:
+        try:
+            response = await client.get(url + "/metrics")
+            response.raise_for_status()
+            found = False
+            for line in response.text.splitlines():
+                match = SAMPLE.match(line)
+                if not match or match[1] != "vllm:num_preemptions_total":
+                    continue
+                labels = tuple(sorted(LABEL.findall(match[2] or "")))
+                value = float(match[3])
+                if labels in seen or not math.isfinite(value) or value < 0:
+                    return None
+                seen.add(labels)
+                counters[url, labels] = value
+                found = True
+            if not found:
+                return None
+        except (ValueError, httpx.HTTPError):
+            return None
+    return counters or None
+
+
+def preemptions(before, after):
+    if not before or not after or before.keys() != after.keys():
+        return None
+    changes = [after[k] - v for k, v in before.items()]
+    return sum(changes) if min(changes) >= 0 else None
 
 
 async def snapshot(client, urls):

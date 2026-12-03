@@ -45,7 +45,7 @@ def parser():
                 group.add_argument("--replay-plan", type=Path)
             else:
                 s.add_argument("--out", type=Path, required=True)
-                s.add_argument("--batch")
+
         if name == "run":
             for key in ("input", "output", "batch", "concurrency"):
                 s.add_argument("--" + key)
@@ -172,14 +172,24 @@ def main(argv=None):
         }
         c = load(a.config, overrides if a.command in ("run", "plan") else None)
         if a.command == "plan" or getattr(a, "replay_plan", None):
-            if c["data"]["length_policy"] != "preserve" or len(c["test"]["batch"]) != 1:
-                raise ValueError(
-                    "plan/replay requires length_policy: preserve and one batch size (--batch N)"
-                )
+            if c["data"]["length_policy"] != "preserve":
+                raise ValueError("budget plan/replay requires length_policy: preserve")
             if a.command == "plan":
+                import uuid
                 from . import plan
+                from .budget import discover
+                from .workflows import api_headers
 
-                header, rows = plan.generate(c, c["test"]["batch"][0])
+                if a.out.exists():
+                    raise ValueError(f"plan output already exists: {a.out}")
+                header, rows = asyncio.run(
+                    discover(
+                        c,
+                        uuid.uuid4().hex,
+                        api_headers(c),
+                        lambda msg: print(msg, file=sys.stderr),
+                    )
+                )
                 plan.write(a.out, header, rows)
                 print(
                     json.dumps(

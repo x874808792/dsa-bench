@@ -348,22 +348,30 @@ dsa-bench run --config runs/native/bench.yaml --input 131072 --output 1024 --bat
 <a id="native-varlen"></a>
 ### 混部变长输入与变长输出
 
-场景名仍用 `native-apc`。复制 [完整变长配置](examples/native-apc-varlen.yaml) 为 `bench-varlen.yaml`，修改服务地址、DP、模型长度上限及数据路径。数据路径相对配置文件解析。JSONL 每行可使用 `{"sample_id":"q1","text":"完整输入"}` 或 `{"sample_id":"q2","prompt_token_ids":[101,202]}`。文本用本地 tokenizer 编码，不自动加聊天模板。允许相同首 token。缺少 sample_id 时以文件行号标识，显式 ID 使用唯一非空字符串。
+变长 Native APC 用每 Rank 的逻辑 token 预算控制本轮负载。复制 [变长配置](examples/native-apc-varlen.yaml)，设置统一的内部 DP 服务入口、实际 DP、模型长度、数据集路径和 `test.rank_token_budget`。移除旧配置的 `test.batch`、`data.rank_assignment`。原版 vLLM-Ascend 和 KVAF 混部使用同一个 vLLM Core 路由挂钩。预算示例 100 万 tokens，实际取值需按部署容量确定。
 
-`length_policy: preserve` 保留每条输入原长。配置中删除固定的 test.input 和 test.output。例如 DP=2、batch=4，需要 8 条不同样本。先保留能放下「原输入 + 最长目标输出」的行，再按 dataset_seed 抽出 8 条。每条单独抽一个目标输出长度，最后打乱顺序，每个 Rank 分到 4 条。相同数据、文件顺序、分词结果、配置与实现产生相同计划。不同 seed 可产生不同组合。repeat 重复同一负载，每次执行生成新 salt。
+在每个 vLLM API 进程的环境安装本仓库的 Python 包，从同一环境执行下列命令。将 `DSA_BENCH_ROUTE_DIR` 加入 API 服务启动脚本并重启。客户端与所有 API 进程需要看到同一个可读写目录，跨容器时挂载共享卷。目录用于传递候选 Rank 和路由确认，仅供参与测试的进程写入。挂钩适配 Core 提交 `ced6857afa` 的内部 DP 路由循环，安装时检查代码匹配；独立 Rank 端点和外部 LB 无法在此处调用全组内部评分。
 
 ```bash
-mkdir -p plans
-dsa-bench plan --config bench-varlen.yaml --batch 16 --out plans/bs16.jsonl
-dsa-bench run --config bench-varlen.yaml --verbose
-dsa-bench run --config bench-varlen.yaml --batch 1,2,4 --verbose
-dsa-bench run --config bench-varlen.yaml --dataset-seed 2027 --verbose
-dsa-bench run --config bench-varlen.yaml --batch 16 --replay-plan plans/bs16.jsonl --verbose
+export DSA_BENCH_ROUTE_DIR=/home/local_kiwi/dsa-budget-route
+mkdir -p "$DSA_BENCH_ROUTE_DIR"
+python -m dsa_bench.budget_route --vllm-root /vllm-workspace/vllm
 ```
 
-plan 离线运行并展示各 rank 负载。run 在每个 case 的第一条 warmup 前写入 plan.jsonl（首行元数据和 SHA-256，后续每行包含完整 IDs、样本 ID、rank、顺序及输出目标）。复测直接读取计划，可在无原始数据文件的客户端回放。保留相同模型、DP/TP/PP、batch 和输出范围，确保上下文容量容纳计划。plan 和 replay 每次选一个 batch，普通 run 支持 batch 扫描。
+在客户端导出同一共享目录后，直接运行。输入支持 JSONL 中的 `prompt_token_ids`、整数数组 `question` 或配置的文本字段。seed 打乱样本顺序并为每条样本抽取正式输出长度。对符合模型上下文限制的请求，warmup 使用原始输入、生成 1 token，按「原输入长度 + 正式目标输出长度」累计预留。客户端逐条等待路由确认，服务端仅在仍具备余额的 Rank 中执行自身评分，已获分配的 warmup 可并行运行。该机制要求一次 case 独占预算，另一个独立 case 或业务流量的占用不计入本轮。单 Rank 服务无需路由挂钩。
 
-每条 warmup 只输出 1 token，全部成功后正式请求使用配对的 rank 和 salt，按各自目标生成并核对 usage。短输出完成后不补请求。每条 replay 单独检查缓存，缺失、零命中或超过 max_uncached 均使 case 验证失败，短于缓存块的输入也可能零命中。summary.json 的 requests 记录逐条观测，ranks 汇总输入负载、目标及实际输出、未缓存量和客户端发送/首 token 跨度。缺失观测记 null。Native APC 的实际设备 BS、满 BS 步数和 Scheduler TPS 仍需服务端观测。相同计划可复现目标负载，实际调度时序可能有差异。
+```bash
+cp examples/native-apc-varlen.yaml bench-varlen.yaml
+dsa-bench run --config bench-varlen.yaml --dataset-seed 1024 --verbose
+# 另一套服务使用同一份 plan（CFG 指向另一服务）
+dsa-bench run --config "$CFG" --replay-plan "$PLAN" --verbose
+# 只做在线 warmup、记录分配并保存计划
+dsa-bench plan --config bench-varlen.yaml --out plans/budget-1024.jsonl
+```
+
+首个无法放入任何 Rank 的合格请求会终止选样，保留剩余预算；也可能先耗尽数据集。plan 记录停止原因、各 Rank 请求条数与预留总量。所有 warmup 成功后写出 v2 plan，再按相同 rank 和 salt 一次并发提交正式请求。回放在目标部署重新预热，使用该轮的新 salt；无需原数据集。旧版等 BS 的 v1 变长 plan 不适用于此场景。固定长度 Native APC 继续使用每 Rank BS。
+
+沿用每条请求的 APC `max_uncached` 校验。汇总的平均输入和实际输出长度为所有 Rank 正式成功请求的 usage 总和分别除以成功请求数。客户端集中放行后由 vLLM Scheduler 决定实际 batch；客户端窗口吞吐反映输出到达情况。抢占观测取配置的 metrics 端点在正式轮的计数增量，含同时段其他流量，计数缺失显示 N/A；抢占不影响通过条件。逻辑预算不等价于物理 HBM 占用。卸载路由挂钩可运行 `python -m dsa_bench.budget_route --vllm-root /vllm-workspace/vllm --restore` 后重启 API。
 
 <a id="lb"></a>
 ## 7. 部署和测试：PD 分离 Load Balance
@@ -1001,9 +1009,10 @@ dsa-bench install --kvaf-root /path/to/KVAF-Develop --restore
 | `data.path` | 无 | JSONL 文件；jsonl 必填 |
 | `data.text_field` | prompt | 文本字段名；无该字段可读取 text |
 | `data.length_policy` | exact | exact 要求长度相等；truncate 明确允许截短更长行，不补齐短行；变长 APC 使用 preserve 保留原长 |
-| `data.dataset_seed / rank_assignment` | 1024 / random_equal_count | 变长 APC 抽样和分配。各 Rank 请求条数相同，token 总量可能不同 |
+| `data.dataset_seed` | 1024 | 变长 APC 抽样顺序和每个样本的目标输出长度 |
+| `test.rank_token_budget` | 变长必填 | 单个 Rank 的输入和正式输出累计预留上限 |
 | `test.output_range` | 变长必填 | 每条请求在 min 到 max 之间抽取目标输出长度，含两端 |
-| `test.max_model_len` | 变长可取 mixed.max_model_len | 按输入长度加最大输出筛选可用样本 |
+| `test.max_model_len` | 变长可取 mixed.max_model_len | 按输入长度加该样本目标输出筛选 |
 | `data.seed` | 1024 | 合成输入随机种子 |
 | `test.input/output` | [8192]/[1024] | token 长度列表，组合扫描 |
 | `test.batch` | [1] | APC/barrier 每 Rank 目标 BS |

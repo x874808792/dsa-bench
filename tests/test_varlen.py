@@ -7,9 +7,11 @@ import pytest
 import yaml
 
 from dsa_bench import plan
+from dsa_bench.budget_route import acknowledge, eligible_for
 from dsa_bench.cli import main
 from dsa_bench.config import load, template
 from test_cli_live import Handler
+from test_unified import sse
 
 
 def setup_case(tmp, port=9000):
@@ -18,84 +20,138 @@ def setup_case(tmp, port=9000):
     raw["data"] = dict(
         source="jsonl", path="data.jsonl", length_policy="preserve", dataset_seed=123
     )
-    raw["test"] = dict(batch=[2], output_range=dict(min=3, max=20), max_model_len=400)
+    raw["test"] = dict(
+        rank_token_budget=75, output_range=dict(min=3, max=6), max_model_len=400
+    )
     raw["metrics"] = {"mtp_urls": []}
     raw["apc"] = {"max_uncached": 0}
     cfg = tmp / "bench.yaml"
     cfg.write_text(yaml.safe_dump(raw))
     (tmp / "data.jsonl").write_text(
         "\n".join(
-            json.dumps(dict(sample_id=str(i), prompt_token_ids=[10] * (10 + i)))
-            for i in [*range(12), 400]
+            json.dumps(dict(sample_id=str(i), question=[i] * (10 + i)))
+            for i in range(15)
         )
     )
     return cfg
 
 
-def test_plans(tmp_path):
+def test_seeds_and_config(tmp_path):
     cfg = setup_case(tmp_path)
-    c = load(cfg)
-    header, rows = plan.generate(c, 2)
-    assert (header, rows) == plan.generate(c, 2)
-    assert header["eligible_rows"] == 12 and header["dataset_rows"] == 13
-    assert [r["target_rank"] for r in rows] == [0, 0, 1, 1]
-    assert len({r["sample_id"] for r in rows}) == 4
-    other = plan.generate(load(cfg, {"dataset_seed": 456}), 2)[1]
-    assert [r["sample_id"] for r in other] != [r["sample_id"] for r in rows]
-    path = tmp_path / "plan.jsonl"
-    plan.write(path, header, rows)
-    assert plan.replay(c, 2, path) == (header, rows)
-    path.write_text(path.read_text().replace('"target_rank":0', '"target_rank":1', 1))
-    with pytest.raises(ValueError, match="hash"):
-        plan.replay(c, 2, path)
-    with pytest.raises(ValueError, match="eligible"):
-        plan.generate(c, 7)
+    rows = list(plan.candidates(load(cfg)))
+    assert rows == list(plan.candidates(load(cfg)))
+    assert rows != list(plan.candidates(load(cfg, {"dataset_seed": 1})))
+    with pytest.raises(ValueError, match="remove test.batch"):
+        load(cfg, {"batch": 8})
 
 
-def test_cli_replay_and_routing(tmp_path, capsys):
+def test_live_budget_and_replay(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DSA_BENCH_ROUTE_DIR", str(tmp_path / "router"))
+
     class Tracking(Handler):
+        warm_ranks = {}
+        cache = set()
         calls = []
-        seen = set()
 
         def do_POST(self):
-            self.calls.append(
-                (self.headers["X-data-parallel-rank"], self.headers["X-Request-Id"])
-            )
-            super().do_POST()
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            rid, salt = body["request_id"], body["cache_salt"]
+            rank_header = self.headers.get("X-data-parallel-rank")
+            if rank_header is None:
+                ticket = eligible_for("cmpl-" + rid + "-suffix", 2)
+                rank = max(ticket[1])
+                acknowledge(ticket, rank)
+                self.warm_ranks[body["prompt"][0]] = rank
+            else:
+                rank = int(rank_header)
+                assert self.warm_ranks[body["prompt"][0]] == rank
+            cached = len(body["prompt"]) if (salt, rank) in self.cache else 0
+            self.cache.add((salt, rank))
+            self.calls.append((rank_header, rid))
+            raw = sse(body, cached).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Tracking) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            cfg = str(setup_case(tmp_path, server.server_port))
-            saved = tmp_path / "saved.jsonl"
-            assert main(["plan", "--config", cfg, "--out", str(saved)]) == 0
-            capsys.readouterr()
-            salts = set()
-            for extra in ([], ["--replay-plan", str(saved)]):
-                if extra:
+            cfg = setup_case(tmp_path, server.server_port)
+            for args in ([], ["--replay-plan", str(tmp_path / "saved.jsonl")]):
+                if args:
                     (tmp_path / "data.jsonl").unlink()
                 Tracking.calls.clear()
-                assert main(["run", "--config", cfg, "--json", *extra]) == 0
-                index = json.loads(capsys.readouterr().out)
-                report = Path(index["cases"][0]["report"])
+                assert main(["run", "--config", str(cfg), "--json", *args]) == 0
+                report = Path(json.loads(capsys.readouterr().out)["cases"][0]["report"])
                 summary = json.loads(report.read_text())
-                assert (report.parent / "plan.jsonl").read_bytes() == saved.read_bytes()
-                planned = [
-                    json.loads(line) for line in saved.read_text().splitlines()[1:]
-                ]
-                assert len(Tracking.calls) == 8
-                for j, (rank, rid) in enumerate(Tracking.calls):
-                    tag = rid.split("-")[-1]
-                    assert tag[0] == ("W" if j < 4 else "M")
-                    assert int(rank) == planned[int(tag[1:])]["target_rank"]
+                path = report.parent / "plan.jsonl"
+                header, rows = plan.replay(load(cfg), path)
+                assert len(Tracking.calls) == 2 * len(rows)
                 assert summary["apc"]["verified"]
-                assert all(row["uncached_sum"] == 0 for row in summary["ranks"])
-                assert len(Tracking.seen - salts) == 4
-                salts.update(Tracking.seen)
-                for row in summary["requests"]:
-                    slot = planned[int(row["request_id"].split("-M")[-1])]
-                    assert row["usage"]["completion_tokens"] == slot["output_tokens"]
+                assert summary["client"]["mean_input_tokens"] == sum(
+                    len(r["prompt_token_ids"]) for r in rows
+                ) / len(rows)
+                assert summary["client"]["mean_output_tokens"] == sum(
+                    r["output_tokens"] for r in rows
+                ) / len(rows)
+                for rank in range(2):
+                    reserved = sum(
+                        len(r["prompt_token_ids"]) + r["output_tokens"]
+                        for r in rows
+                        if r["target_rank"] == rank
+                    )
+                    assert 0 < reserved == header["reserved_tokens_by_rank"][rank] <= 75
+                saved = tmp_path / "saved.jsonl"
+                if args:
+                    assert path.read_bytes() == saved.read_bytes()
+                else:
+                    saved.write_bytes(path.read_bytes())
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_budget_overflow_replay(tmp_path):
+    c = load(setup_case(tmp_path))
+    rows = [
+        dict(
+            sample_id="large",
+            prompt_token_ids=[11] * 74,
+            output_tokens=3,
+            target_rank=0,
+            rank_order=0,
+        )
+    ]
+    header = dict(
+        **plan.signature(c), requests_by_rank=[1, 0], reserved_tokens_by_rank=[77, 0]
+    )
+    path = tmp_path / "over.jsonl"
+    plan.write(path, dict(**header, plan_hash=plan.plan_hash(header, rows)), rows)
+    with pytest.raises(ValueError, match="exceeds"):
+        plan.replay(c, path)
+
+
+def test_router_install_restore(tmp_path):
+    from dsa_bench.budget_route import EDITS, patch
+
+    # Minimal source containing the three upstream statements and indentation.
+    path = tmp_path / "router.py"
+    source = (
+        "def select(self):\n        if True:\n"
+        + EDITS[0][0]
+        + "            for idx in range(2):\n"
+        + EDITS[1][0]
+        + EDITS[2][0]
+    )
+    path.write_text(source)
+    patch(path)
+    installed = path.read_text()
+    patch(path)
+    assert installed == path.read_text()
+    patch(path, restore=True)
+    assert path.read_text() == source
+    path.write_text(source.replace(EDITS[1][0], "                pass\n"))
+    with pytest.raises(ValueError, match="unsupported"):
+        patch(path)

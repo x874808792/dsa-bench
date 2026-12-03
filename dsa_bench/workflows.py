@@ -13,7 +13,13 @@ from .config import endpoints
 from . import plan
 from .data import prepare
 from .client import request
-from .metrics import client_summary, snapshot, mtp_delta
+from .metrics import (
+    client_summary,
+    snapshot,
+    mtp_delta,
+    preemption_snapshot,
+    preemptions,
+)
 from .trace import summarize_trace
 
 
@@ -33,7 +39,16 @@ def target(c, rank):
 
 
 async def plain_case(
-    c, prompts, output, load, case_id, emit, client=None, report_sink=None, planned=None
+    c,
+    prompts,
+    output,
+    load,
+    case_id,
+    emit,
+    client=None,
+    report_sink=None,
+    planned=None,
+    already_warm=False,
 ):
     native = c["scenario"] == "native-apc"
     rows = []
@@ -41,7 +56,7 @@ async def plain_case(
 
     async def execute(http):
         async def one(i, warm=False):
-            rank = i // load if native else None
+            rank = i // load if native and planned is None else None
             target_output = output
             if planned is not None:
                 rank = planned[i]["target_rank"]
@@ -74,7 +89,7 @@ async def plain_case(
                 )
             return r
 
-        if native:
+        if native and not already_warm:
             emit(f"[WARMUP] 独立前缀 {len(prompts)} 条")
             warm = await asyncio.gather(*(one(i, True) for i in range(len(prompts))))
             if any(r["status"] != "PASSED" for r in warm):
@@ -87,6 +102,11 @@ async def plain_case(
                     "warnings": warnings,
                     "batch_status": "UNAVAILABLE",
                 }
+        pre_before = (
+            await preemption_snapshot(http, c["metrics"]["mtp_urls"])
+            if planned is not None
+            else None
+        )
         before = None
         mtp_error = None
         try:
@@ -143,6 +163,11 @@ async def plain_case(
                 report_sink.update(
                     requests=rows, client=client_summary(rows, c["metrics"]["trim"])
                 )
+        pre_after = (
+            await preemption_snapshot(http, c["metrics"]["mtp_urls"])
+            if planned is not None
+            else None
+        )
         after = None
         try:
             after = await snapshot(http, c["metrics"]["mtp_urls"])
@@ -194,6 +219,11 @@ async def plain_case(
             "requests": rows,
             "client": client_summary(rows, c["metrics"]["trim"]),
             "mtp": mtp,
+            **(
+                {"wave_preemptions": preemptions(pre_before, pre_after)}
+                if planned is not None
+                else {}
+            ),
             "warnings": warnings,
             "apc": apc,
             "batch_status": "UNAVAILABLE" if native else "NOT_APPLICABLE",
@@ -254,7 +284,8 @@ async def sweep(c, emit, completed):
     )
     index = []
     lb = c["scenario"].endswith("-lb")
-    levels = c["test"]["concurrency" if lb else "batch"]
+    variable = c["data"]["length_policy"] == "preserve"
+    levels = [None] if variable else c["test"]["concurrency" if lb else "batch"]
     try:
         for inp, out, level, repeat in product(
             c["test"].get("input", [None]),
@@ -274,14 +305,19 @@ async def sweep(c, emit, completed):
                 "data_source": c["data"]["source"],
                 "input_tokens": inp,
                 "output_tokens": out,
-                "concurrency" if lb else "batch": level,
+                **({} if variable else {"concurrency" if lb else "batch": level}),
                 "repeat": repeat + 1,
                 "status": "FAILED",
                 "config": snapshot_config,
                 "benchmark_version": "1.0.0",
             }
+            load_label = (
+                f"每 Rank token 预算={c['test']['rank_token_budget']}"
+                if variable
+                else f"{'全局并发' if lb else '每 Rank 目标 BS'}={level}"
+            )
             emit(
-                f"场景: {c['scenario']} | 模型: {c['model']} | {'全局并发' if lb else '每 Rank 目标 BS'}={level} | {c['data']['source']} | Input={inp or '原长'} Output={out or c['test'].get('output_range')}"
+                f"场景: {c['scenario']} | 模型: {c['model']} | {load_label} | {c['data']['source']} | Input={inp or '原长'} Output={out or c['test'].get('output_range')}"
             )
             for role, r in c["topology"].items():
                 emit(f"  {role}: DP{r['dp']} TP{r['tp']} PP{r['pp']}（配置声明）")
@@ -293,22 +329,17 @@ async def sweep(c, emit, completed):
                     from .mooncake.report import offsets
 
                     baseline = offsets(trace_paths)
-                count = (
-                    c["test"]["requests"]
-                    if lb
-                    else level
-                    * c["topology"][
-                        "mixed" if c["scenario"] == "native-apc" else "decode"
-                    ]["dp"]
-                )
                 planned = None
-                if inp is None:
-                    source = c.get("_replay_plan")
-                    header, planned = (
-                        plan.replay(c, level, source)
-                        if source
-                        else plan.generate(c, level)
-                    )
+                already_warm = False
+                if variable:
+                    from .budget import discover
+
+                    if source := c.get("_replay_plan"):
+                        header, planned = plan.replay(c, source)
+                    else:
+                        header, planned = await discover(c, eid, api_headers(c), emit)
+                        already_warm = True
+                    count = len(planned)
                     plan.write(directory / "plan.jsonl", header, planned)
                     metadata.update(
                         plan=header,
@@ -317,10 +348,16 @@ async def sweep(c, emit, completed):
                     )
                     emit(
                         f"[PLAN] seed={header['dataset_seed']} hash={header['plan_hash']} "
-                        f"候选 {header['eligible_rows']}/{header['dataset_rows']} | {directory / 'plan.jsonl'}"
+                        f"各 Rank 预留 {header['reserved_tokens_by_rank']} | {directory / 'plan.jsonl'}"
                     )
                     prompts = [row["prompt_token_ids"] for row in planned]
                 else:
+                    role = "mixed" if c["scenario"] == "native-apc" else "decode"
+                    count = (
+                        c["test"]["requests"]
+                        if lb
+                        else level * c["topology"][role]["dp"]
+                    )
                     prompts, path, hashes = prepare(c, count, inp, directory)
                     metadata["prompt_sha256"] = hashes
                 metadata["expected_requests"] = count
@@ -339,6 +376,7 @@ async def sweep(c, emit, completed):
                         emit,
                         report_sink=metadata,
                         planned=planned,
+                        already_warm=already_warm,
                     )
                 metadata.update(result)
                 if planned is not None:

@@ -47,7 +47,6 @@ FIELDS = {
         "seed",
         "length_policy",
         "dataset_seed",
-        "rank_assignment",
     },
     "test": {
         "input",
@@ -57,6 +56,7 @@ FIELDS = {
         "requests",
         "timeout",
         "repeat",
+        "rank_token_budget",
         "output_range",
         "max_model_len",
     },
@@ -169,7 +169,9 @@ def load(path="bench.yaml", overrides=None):
         raise ValueError(f"scenario must be one of {SCENARIOS}")
     barrier = c["scenario"].endswith("-barrier")
     lb = c["scenario"].endswith("-lb")
-    c["test"].setdefault("concurrency" if lb else "batch", [1])
+    variable = c["data"]["length_policy"] == "preserve"
+    if not variable:
+        c["test"].setdefault("concurrency" if lb else "batch", [1])
     if lb:
         c["test"].setdefault("requests", 128)
     if lb and "batch" in c["test"]:
@@ -178,7 +180,6 @@ def load(path="bench.yaml", overrides=None):
         )
     if not lb and any(k in c["test"] for k in ("concurrency", "requests")):
         raise ValueError("APC/barrier use batch, not concurrency/requests")
-    variable = c["data"]["length_policy"] == "preserve"
     length_keys = ("input", "output")
     if variable:
         if c["scenario"] != "native-apc" or c["data"]["source"] != "jsonl":
@@ -205,19 +206,24 @@ def load(path="bench.yaml", overrides=None):
         c["test"]["max_model_len"] = limit
         if type(c["data"].setdefault("dataset_seed", 1024)) is not int:
             raise ValueError("dataset_seed requires an integer")
-        if (
-            c["data"].setdefault("rank_assignment", "random_equal_count")
-            != "random_equal_count"
-        ):
-            raise ValueError("unsupported rank_assignment")
+        positive(c["test"].get("rank_token_budget"), "rank_token_budget")
+        if "batch" in c["test"]:
+            raise ValueError("remove test.batch / --batch for token-budget warmup")
+        if c["topology"]["mixed"].get("routing") != "header":
+            raise ValueError(
+                "budget warmup needs a shared internal DP endpoint (routing: header)"
+            )
     elif (
         "output_range" in c["test"]
         or "max_model_len" in c["test"]
         or "dataset_seed" in c["data"]
-        or "rank_assignment" in c["data"]
+        or "rank_token_budget" in c["test"]
     ):
         raise ValueError("variable-length options require length_policy: preserve")
-    for key in (*length_keys, "concurrency" if lb else "batch"):
+    for key in (
+        *length_keys,
+        *([] if variable else ["concurrency" if lb else "batch"]),
+    ):
         c["test"][key] = sequence(c["test"][key], key)
     for key in ("repeat", *(["requests"] if lb else [])):
         positive(c["test"][key], key)

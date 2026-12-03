@@ -32,73 +32,56 @@ def plan_hash(header, rows):
     return digest.hexdigest()
 
 
-def generate(c, batch):
+def candidates(c):
+    """Shuffle file offsets; only materialize token arrays for the sampled prefix."""
     data, test = c["data"], c["test"]
-    role = c["topology"]["mixed"]
-    count = batch * role["dp"]
-    seed = data["dataset_seed"]
-    limits = test["output_range"]
-    sampler = rng(seed, "samples")
-    rows, seen = [], set()
-    eligible = 0
+    seen = set()
     tok = None
-    with open(data["path"], encoding="utf-8") as source:
-        for line_num, line in enumerate(source, 1):
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            sid = row.get("sample_id", f"line-{line_num}")
+    with open(data["path"], "rb") as source:
+        offsets = []
+        while True:
+            pos = source.tell()
+            line = source.readline()
+            if not line:
+                break
+            if line.strip():
+                offsets.append((pos, len(offsets) + 1))
+        rng(data["dataset_seed"], "samples").shuffle(offsets)
+        for pos, index in offsets:
+            source.seek(pos)
+            row = json.loads(source.readline())
+            sid = row.get("sample_id", f"row-{index}")
             if not isinstance(sid, str) or not sid or sid in seen:
-                raise ValueError(
-                    f"line {line_num}: invalid or duplicate sample_id {sid!r}"
-                )
+                raise ValueError(f"invalid or duplicate sample_id {sid!r}")
             seen.add(sid)
-            ids = row.get("prompt_token_ids")
+            ids = row.get("prompt_token_ids", row.get("question"))
             if ids is None:
                 text = row.get(data["text_field"], row.get("text"))
                 if not isinstance(text, str):
-                    raise ValueError(
-                        f"line {line_num}: expected text or prompt_token_ids"
-                    )
+                    raise ValueError(f"{sid}: expected text or token IDs")
                 tok = tok or tokenizer(c.get("tokenizer"))
                 ids = tok.encode(text, add_special_tokens=False)
             if not valid_ids(ids):
-                raise ValueError(f"line {line_num}: expected nonempty token IDs")
-            if len(ids) + limits["max"] > test["max_model_len"]:
-                continue
-            eligible += 1
-            # Reservoir sampling retains at most one case of token arrays in memory.
-            slot = eligible - 1 if eligible <= count else sampler.randrange(eligible)
-            if slot < count:
-                item = dict(
-                    sample_id=sid,
-                    prompt_token_ids=ids,
-                    output_tokens=rng(seed, "output", sid).randint(
-                        limits["min"], limits["max"]
-                    ),
-                )
-                if slot == len(rows):
-                    rows.append(item)
-                else:
-                    rows[slot] = item
-    if eligible < count:
-        raise ValueError(f"need {count} eligible samples, found {eligible}/{len(seen)}")
-    rng(seed, "ranks").shuffle(rows)
-    for i, row in enumerate(rows):
-        row.update(target_rank=i // batch, rank_order=i % batch)
-    header = dict(
-        version=1,
+                raise ValueError(f"{sid}: invalid token IDs")
+            limits = test["output_range"]
+            output = rng(data["dataset_seed"], "output", sid).randint(
+                limits["min"], limits["max"]
+            )
+            if len(ids) + output <= test["max_model_len"]:
+                yield dict(sample_id=sid, prompt_token_ids=ids, output_tokens=output)
+
+
+def signature(c):
+    role = c["topology"]["mixed"]
+    return dict(
+        version=2,
         model=c["model"],
         dp=role["dp"],
         tp=role["tp"],
         pp=role["pp"],
-        batch=batch,
-        dataset_seed=seed,
-        output_range=limits,
-        dataset_rows=len(seen),
-        eligible_rows=eligible,
+        rank_token_budget=c["test"]["rank_token_budget"],
+        output_range=c["test"]["output_range"],
     )
-    return dict(**header, plan_hash=plan_hash(header, rows)), rows
 
 
 def write(path, header, rows):
@@ -109,29 +92,22 @@ def write(path, header, rows):
             dest.write(canonical(obj) + "\n")
 
 
-def replay(c, batch, path):
+def replay(c, path):
     with Path(path).open(encoding="utf-8") as source:
         header = json.loads(source.readline())
         rows = [json.loads(line) for line in source]
     expected = header.pop("plan_hash")
     if plan_hash(header, rows) != expected:
         raise ValueError("replay plan hash mismatch")
-    role = c["topology"]["mixed"]
-    signature = dict(
-        version=1,
-        model=c["model"],
-        dp=role["dp"],
-        tp=role["tp"],
-        pp=role["pp"],
-        batch=batch,
-        output_range=c["test"]["output_range"],
-    )
-    if any(header.get(k) != v for k, v in signature.items()):
-        raise ValueError("replay plan topology, model, batch or output_range mismatch")
-    if len(rows) != batch * role["dp"]:
-        raise ValueError("invalid replay request count")
+    if any(header.get(k) != v for k, v in signature(c).items()):
+        raise ValueError(
+            "replay needs matching version-2 budget, topology, model and output range"
+        )
+    if not rows:
+        raise ValueError("empty budget plan")
     seen = set()
-    slots = set()
+    usage = [0] * header["dp"]
+    counts = [0] * header["dp"]
     limits = header["output_range"]
     for row in rows:
         sid, ids, output = (
@@ -149,14 +125,20 @@ def replay(c, batch, path):
             or not limits["min"] <= output <= limits["max"]
             or len(ids) + output > c["test"]["max_model_len"]
             or type(rank) is not int
-            or not 0 <= rank < role["dp"]
+            or not 0 <= rank < header["dp"]
             or type(order) is not int
-            or not 0 <= order < batch
-            or (rank, order) in slots
+            or order != counts[rank]
         ):
             raise ValueError(f"invalid replay plan row {sid!r}")
-        slots.add((rank, order))
+        counts[rank] += 1
+        usage[rank] += len(ids) + output
+        if usage[rank] > header["rank_token_budget"]:
+            raise ValueError(f"rank {rank} exceeds its token budget")
         seen.add(sid)
+    if counts != header.get("requests_by_rank") or usage != header.get(
+        "reserved_tokens_by_rank"
+    ):
+        raise ValueError("plan reservation totals mismatch")
     return dict(**header, plan_hash=expected), rows
 
 

@@ -29,8 +29,10 @@ def render(r, verbose=False):
     ]
     if r.get("plan"):
         header = r["plan"]
-        lines[1] = (
-            f"Input=原长 Output={header['output_range']} | 每 Rank 目标 BS={r['batch']}"
+        lines[1] = f"Input=原长 Output={header['output_range']} | " + (
+            f"每 Rank token 预算={header['rank_token_budget']}"
+            if "rank_token_budget" in header
+            else f"每 Rank 目标 BS={r.get('batch')}"
         )
         lines.append(
             f"dataset_seed={header['dataset_seed']} plan_hash={header['plan_hash']}"
@@ -45,6 +47,11 @@ def render(r, verbose=False):
                     f"{row['output_min']}/{row['output_median']}/{row['output_max']} "
                     f"{row['actual_output_sum']} {row['uncached_sum']} {fmt(row['first_token_span_ms'])}"
                 )
+    if "wave_preemptions" in r:
+        lines.append("正式轮服务端抢占计数增量（含同端点其他流量）: " + fmt(r["wave_preemptions"]))
+    if "mean_input_tokens" in client:
+        lines.append(f"全 Rank 成功请求 n={client['successful']} | 平均输入长度={fmt(client['mean_input_tokens'])} "
+                     f"平均实际输出长度={fmt(client['mean_output_tokens'])} tokens/请求")
     for name, v in r.get("topology", {}).items():
         lines.append(f"{name}: DP{v['dp']} TP{v['tp']} PP{v.get('pp', 1)}（配置声明）")
     if r.get("error"):
@@ -170,6 +177,9 @@ def save_csv(path, r):
         "status": r.get("status"),
         "batch": r.get("batch"),
         "concurrency": r.get("concurrency"),
+        "wave_preemptions": r.get("wave_preemptions"),
+        "mean_input_tokens": client.get("mean_input_tokens"),
+        "mean_output_tokens": client.get("mean_output_tokens"),
         "input": r.get("input_tokens"),
         "output": r.get("output_tokens"),
         "e2e_mean_ms": client.get("e2e_ms", {}).get("mean"),
