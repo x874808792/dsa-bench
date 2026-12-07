@@ -41,6 +41,7 @@ async def request(
     salt=None,
     timeout=600,
     token_ids=True,
+    route_ack=None,
 ):
     start = time.monotonic()
     first = last = None
@@ -71,6 +72,17 @@ async def request(
                 headers={**(headers or {}), "X-Request-Id": rid},
             ) as response:
                 response.raise_for_status()
+                if route_ack is not None:
+                    selected = response.headers.get("X-DSA-Selected-Rank")
+                    if (
+                        not selected
+                        or not selected.isascii()
+                        or not selected.isdecimal()
+                    ):
+                        raise ValueError(
+                            "missing or invalid X-DSA-Selected-Rank, check vLLM hook and middleware"
+                        )
+                    route_ack.set_result(int(selected))
                 rank = response.headers.get("X-PD-Decode-Rank")
                 if rank is not None:
                     row["decode_rank"] = int(rank)

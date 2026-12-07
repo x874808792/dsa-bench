@@ -350,15 +350,23 @@ dsa-bench run --config runs/native/bench.yaml --input 131072 --output 1024 --bat
 
 变长 Native APC 用每 Rank 的逻辑 token 预算控制本轮负载。复制 [变长配置](examples/native-apc-varlen.yaml)，设置统一的内部 DP 服务入口、实际 DP、模型长度、数据集路径和 `test.rank_token_budget`。移除旧配置的 `test.batch`、`data.rank_assignment`。原版 vLLM-Ascend 和 KVAF 混部使用同一个 vLLM Core 路由挂钩。预算示例 100 万 tokens，实际取值需按部署容量确定。
 
-在每个 vLLM API 进程的环境安装本仓库的 Python 包，从同一环境执行下列命令。将 `DSA_BENCH_ROUTE_DIR` 加入 API 服务启动脚本并重启。客户端与所有 API 进程需要看到同一个可读写目录，跨容器时挂载共享卷。目录用于传递候选 Rank 和路由确认，仅供参与测试的进程写入。挂钩适配 Core 提交 `ced6857afa` 的内部 DP 路由循环，安装时检查代码匹配；独立 Rank 端点和外部 LB 无法在此处调用全组内部评分。
+多 Rank 在线选样时，在客户端和每个 vLLM API 环境更新到同一版本。在 vLLM API 容器的仓库根目录执行以下命令。原版和 KVAF 都要定位到实际导入的 vLLM Core，挂钩适配 `ced6857afa` 的内部 DP 评分循环。已有同版本路由补丁可以重复执行安装命令。
 
 ```bash
-export DSA_BENCH_ROUTE_DIR=/home/local_kiwi/dsa-budget-route
-mkdir -p "$DSA_BENCH_ROUTE_DIR"
-python -m dsa_bench.budget_route --vllm-root /vllm-workspace/vllm
+python -m pip install -e . --no-deps
+VLLM_ROOT=$(python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("vllm").origin).resolve().parents[1])')
+python -m dsa_bench.budget_route --vllm-root "$VLLM_ROOT"
 ```
 
-在客户端导出同一共享目录后，直接运行。输入支持 JSONL 中的 `prompt_token_ids`、整数数组 `question` 或配置的文本字段。seed 打乱样本顺序并为每条样本抽取正式输出长度。对符合模型上下文限制的请求，warmup 使用原始输入、生成 1 token，按「原输入长度 + 正式目标输出长度」累计预留。客户端逐条等待路由确认，服务端仅在仍具备余额的 Rank 中执行自身评分，已获分配的 warmup 可并行运行。该机制要求一次 case 独占预算，另一个独立 case 或业务流量的占用不计入本轮。单 Rank 服务无需路由挂钩。
+在 `vllm serve` 启动参数中增加下面这一项，重启所有 API 进程。旧的 `DSA_BENCH_ROUTE_DIR` 和共享目录挂载可移除。仅回放已有 Plan 或 DP1 无需安装这套路由组件。
+
+```bash
+--middleware dsa_bench.budget_route.BudgetRouteMiddleware
+```
+
+请直连内部 DP 的统一 API 入口。服务端需要在同一个 API 进程执行中间件和路由选择。用专用测试入口，避免代理缓冲或过滤请求头。Warmup 通过 `X-DSA-Allowed-Ranks` 传候选集合，服务端按 `X-Request-Id` 关联，选定 Rank 后立即通过 `X-DSA-Selected-Rank` 响应头确认。缺少确认、Rank 越界或 Warmup 失败都将中止选样。正式回放沿用原有指定 Rank 的请求头。
+
+在客户端直接运行。输入支持 JSONL 中的 `prompt_token_ids`、整数数组 `question` 或配置的文本字段。seed 打乱样本顺序并为每条样本抽取正式输出长度。对符合模型上下文限制的请求，warmup 使用原始输入、生成 1 token，按「原输入长度 + 正式目标输出长度」累计预留。客户端逐条等待路由确认，服务端仅在仍具备余额的 Rank 中执行自身评分，已获分配的 warmup 可并行运行。该机制要求一次 case 独占预算，另一个独立 case 或业务流量的占用不计入本轮。单 Rank 服务无需路由挂钩。
 
 ```bash
 cp examples/native-apc-varlen.yaml bench-varlen.yaml
@@ -369,9 +377,9 @@ dsa-bench run --config "$CFG" --replay-plan "$PLAN" --verbose
 dsa-bench plan --config bench-varlen.yaml --out plans/budget-1024.jsonl
 ```
 
-首个无法放入任何 Rank 的合格请求会终止选样，保留剩余预算；也可能先耗尽数据集。plan 记录停止原因、各 Rank 请求条数与预留总量。所有 warmup 成功后写出 v2 plan，再按相同 rank 和 salt 一次并发提交正式请求。回放在目标部署重新预热，使用该轮的新 salt；无需原数据集。旧版等 BS 的 v1 变长 plan 不适用于此场景。固定长度 Native APC 继续使用每 Rank BS。
+首个无法放入任何 Rank 的合格请求会终止选样，保留剩余预算；也可能先耗尽数据集。使用 `--verbose` 查看每个 Rank 输入长度的 min/median/max，JSON 报告也保留这些值。plan 记录停止原因、各 Rank 请求条数与预留总量。所有 warmup 成功后写出 v2 plan，再按相同 rank 和 salt 一次并发提交正式请求。回放在目标部署重新预热，使用该轮的新 salt；无需原数据集。旧版等 BS 的 v1 变长 plan 不适用于此场景。固定长度 Native APC 继续使用每 Rank BS。
 
-沿用每条请求的 APC `max_uncached` 校验。汇总的平均输入和实际输出长度为所有 Rank 正式成功请求的 usage 总和分别除以成功请求数。客户端集中放行后由 vLLM Scheduler 决定实际 batch；客户端窗口吞吐反映输出到达情况。抢占观测取配置的 metrics 端点在正式轮的计数增量，含同时段其他流量，计数缺失显示 N/A；抢占不影响通过条件。逻辑预算不等价于物理 HBM 占用。卸载路由挂钩可运行 `python -m dsa_bench.budget_route --vllm-root /vllm-workspace/vllm --restore` 后重启 API。
+沿用每条请求的 APC `max_uncached` 校验。汇总的平均输入和实际输出长度为所有 Rank 正式成功请求的 usage 总和分别除以成功请求数。客户端集中放行后由 vLLM Scheduler 决定实际 batch；客户端窗口吞吐反映输出到达情况。抢占观测取配置的 metrics 端点在正式轮的计数增量，含同时段其他流量，计数缺失显示 N/A；抢占不影响通过条件。逻辑预算不等价于物理 HBM 占用。卸载时删除启动参数中的 BudgetRouteMiddleware，运行 `python -m dsa_bench.budget_route --vllm-root /vllm-workspace/vllm --restore` 后重启 API。
 
 <a id="lb"></a>
 ## 7. 部署和测试：PD 分离 Load Balance
@@ -715,7 +723,8 @@ p95=20ms 表示约 95% 的对应样本不超过 20ms。**先看样本是什么**
 默认 `metrics.trim: 0.1` 将窗口两端各裁去 10%，减小开始和结束的不稳定影响：
 
 - Scheduler 使用各请求输出区间的交集，再裁剪，尽量保留共同 Decode 的时间。
-- 客户端 SSE 使用全轮输出跨度，再裁剪，不保证该时间内所有请求都已进入 Decode。
+- 所有场景的 SSE 取全体正式请求最晚首个 token-ID 事件到最早末个事件的交集，再按 `metrics.trim` 两端各裁剪一次。所有 Rank 共用这个窗口，TPOT 和 TPS 仅计完整落在窗口内的相邻输出间隔。TPOT 报告含 P90。客户端收到输出的时间不能证明设备同步或排除其他流量。
+- 请求失败或缺失、token ID 计数不完整、没有交集或任一请求在窗口内没有完整间隔时，SSE 显示 N/A。变长测试中若观测到正式轮抢占增量为正，SSE 标记 INVALID，保留 client 指标。未采集抢占数据时无法验证抢占情况。
 - E2E、TTFT 和逐请求平均 TPOT 不做这项裁剪。
 
 总体分位数合并原始样本计算，不平均各 Rank 的 p95。`repeat` 的每轮结果单独保留；本工具不会自动把多轮不同状态混成一个分位数。

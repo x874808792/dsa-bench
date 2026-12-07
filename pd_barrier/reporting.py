@@ -11,6 +11,7 @@ def client_latency_summary(requests):
             count=len(values),
             mean=sum(values) / len(values) if values else None,
             p50=percentile(values, 0.5),
+            p90=percentile(values, 0.90),
             p95=percentile(values, 0.95),
             p99=percentile(values, 0.99),
         )
@@ -36,20 +37,23 @@ def render_report(report):
         f"正确性: {report.get('status', 'UNKNOWN')} | 性能: {report.get('performance_status', 'UNAVAILABLE')} | BS: {perf.get('batch_status', 'UNAVAILABLE')}",
         "",
         "客户端延迟（ms；逐请求统计）",
-        f"{'指标':<8} {'样本数':>8} {'mean':>12} {'p50':>12} {'p95':>12} {'p99':>12}",
+        f"{'指标':<8} {'样本数':>8} {'mean':>12} {'p50':>12} {'p90':>12} {'p95':>12} {'p99':>12}",
     ]
     for label, field in [("E2E", "client_e2e_ms"), ("TTFT", "client_ttft_ms")]:
         v = latency[field]
         lines.append(
             f"{label:<10} {v['count']:>8} "
-            + " ".join(f"{number(v[k]):>12}" for k in ("mean", "p50", "p95", "p99"))
+            + " ".join(
+                f"{number(v[k]):>12}" for k in ("mean", "p50", "p90", "p95", "p99")
+            )
         )
     overall = perf.get("overall_tpot_observation_normalized_ms", {})
     lines += [
         "",
         "总体 TPOT（ms；合并各 Rank 的请求×输出步样本）",
         " | ".join(
-            f"{k}: {number(overall.get(k))}" for k in ("mean", "p50", "p95", "p99")
+            f"{k}: {number(overall.get(k))}"
+            for k in ("mean", "p50", "p90", "p95", "p99")
         ),
         f"样本数: {overall.get('count', 0)} | 状态: {overall.get('status', 'UNAVAILABLE')} | 窗口: {overall.get('window_scope') or 'N/A'}",
     ]
@@ -58,13 +62,13 @@ def render_report(report):
     lines += [
         "",
         f"全局 Decode TPS: {number(perf.get('global_decode_tps'))} token/s",
-        "Rank    TPS(tok/s)  TPOT均值(ms)    p50(ms)    p95(ms)    p99(ms)   BS达标率    MTP接受率",
+        "Rank    TPS(tok/s)  TPOT均值(ms)    p50(ms)    p90(ms)    p95(ms)    p99(ms)   BS达标率    MTP接受率",
     ]
     for rank, v in sorted(perf.get("per_rank", {}).items(), key=lambda x: int(x[0])):
         t = v.get("tpot_observation_normalized_ms", {})
         lines.append(
             f"{rank:<6} {number(v.get('decode_tps')):>11} {number(t.get('mean')):>13} "
-            f"{number(t.get('p50')):>10} {number(t.get('p95')):>10} {number(t.get('p99')):>10} "
+            f"{number(t.get('p50')):>10} {number(t.get('p90')):>10} {number(t.get('p95')):>10} {number(t.get('p99')):>10} "
             f"{percent(v.get('target_batch_step_fraction')):>10} {percent(v.get('mtp', {}).get('acceptance')):>12}"
         )
         lines.append(

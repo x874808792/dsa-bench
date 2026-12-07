@@ -7,7 +7,6 @@ import pytest
 import yaml
 
 from dsa_bench import plan
-from dsa_bench.budget_route import acknowledge, eligible_for
 from dsa_bench.cli import main
 from dsa_bench.config import load, template
 from test_cli_live import Handler
@@ -46,7 +45,7 @@ def test_seeds_and_config(tmp_path):
 
 
 def test_live_budget_and_replay(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("DSA_BENCH_ROUTE_DIR", str(tmp_path / "router"))
+    monkeypatch.delenv("DSA_BENCH_ROUTE_DIR", raising=False)
 
     class Tracking(Handler):
         warm_ranks = {}
@@ -58,9 +57,9 @@ def test_live_budget_and_replay(tmp_path, monkeypatch, capsys):
             rid, salt = body["request_id"], body["cache_salt"]
             rank_header = self.headers.get("X-data-parallel-rank")
             if rank_header is None:
-                ticket = eligible_for("cmpl-" + rid + "-suffix", 2)
-                rank = max(ticket[1])
-                acknowledge(ticket, rank)
+                route = json.loads(self.headers["X-DSA-Allowed-Ranks"])
+                assert route["dp"] == 2
+                rank = max(route["eligible"])
                 self.warm_ranks[body["prompt"][0]] = rank
             else:
                 rank = int(rank_header)
@@ -70,6 +69,8 @@ def test_live_budget_and_replay(tmp_path, monkeypatch, capsys):
             self.calls.append((rank_header, rid))
             raw = sse(body, cached).encode()
             self.send_response(200)
+            if rank_header is None:
+                self.send_header("X-DSA-Selected-Rank", str(rank))
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)

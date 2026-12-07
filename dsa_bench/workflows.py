@@ -161,7 +161,10 @@ async def plain_case(
             await asyncio.gather(*tasks, return_exceptions=True)
             if report_sink is not None:
                 report_sink.update(
-                    requests=rows, client=client_summary(rows, c["metrics"]["trim"])
+                    requests=rows,
+                    client=client_summary(
+                        rows, c["metrics"]["trim"], expected=len(prompts)
+                    ),
                 )
         pre_after = (
             await preemption_snapshot(http, c["metrics"]["mtp_urls"])
@@ -217,7 +220,14 @@ async def plain_case(
         return {
             "status": "PASSED" if valid else "FAILED",
             "requests": rows,
-            "client": client_summary(rows, c["metrics"]["trim"]),
+            "client": client_summary(
+                rows,
+                c["metrics"]["trim"],
+                expected=len(prompts),
+                preemptions=preemptions(pre_before, pre_after)
+                if planned is not None
+                else None,
+            ),
             "mtp": mtp,
             **(
                 {"wave_preemptions": preemptions(pre_before, pre_after)}
@@ -256,6 +266,7 @@ async def barrier_case(
         model=c["model"],
         proxy=c["proxy"]["url"],
         coordinator=c["barrier"]["url"],
+        token_ids=c["metrics"]["token_ids"],
         window_trim=c["metrics"]["trim"],
         skip_capacity_insufficient=True,
         epoch_id=case_id,
@@ -265,7 +276,9 @@ async def barrier_case(
         report_sink=report_sink,
     )
     r = await run_case(a, input_tokens, output, load)
-    r["client"] = client_summary(r.get("requests", []))
+    r["client"] = client_summary(
+        r.get("requests", []), c["metrics"]["trim"], expected=load * a.dp_size
+    )
     r["batch_status"] = r.get("performance", {}).get("batch_status", "UNAVAILABLE")
     return r
 

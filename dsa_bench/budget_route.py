@@ -1,41 +1,109 @@
-"""Optional hook in the internal vLLM DP router. One outstanding decision per case."""
+"""ASGI middleware and optional hook for the internal vLLM DP router."""
 
 import argparse
+import asyncio
 import json
 import os
 import re
 from pathlib import Path
 
+_ROUTE = re.compile(r"dsabudget-[0-9a-f]{32}-[0-9]+-warm")
+# Both ASGI and the internal DP client run in the same API process.
+_pending = {}
+
+
+class BudgetRouteMiddleware:
+    """Delay only the warmup response headers until the router chooses a rank."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].endswith("/v1/completions"):
+            return await self.app(scope, receive, send)
+        headers = dict(scope["headers"])
+        if b"x-dsa-allowed-ranks" not in headers:
+            return await self.app(scope, receive, send)
+        rid = headers.get(b"x-request-id", b"").decode("ascii", errors="replace")
+        try:
+            data = json.loads(headers[b"x-dsa-allowed-ranks"])
+            if (
+                not _ROUTE.fullmatch(rid)
+                or rid in _pending
+                or b"x-data-parallel-rank" in headers
+                or not isinstance(data, dict)
+                or type(data.get("dp")) is not int
+                or data["dp"] < 2
+                or not isinstance(data.get("eligible"), list)
+                or not data["eligible"]
+                or any(
+                    type(i) is not int or not 0 <= i < data["dp"]
+                    for i in data["eligible"]
+                )
+            ):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            await send({"type": "http.response.start", "status": 400, "headers": []})
+            return await send(
+                {"type": "http.response.body", "body": b"invalid budget route"}
+            )
+        decision = asyncio.get_running_loop().create_future()
+        _pending[rid] = (data["dp"], decision, set(data["eligible"]))
+        flush = None
+
+        async def respond(message):
+            rank = await decision
+            await send(
+                {
+                    **message,
+                    "headers": [
+                        *message.get("headers", []),
+                        (b"x-dsa-selected-rank", str(rank).encode()),
+                    ],
+                }
+            )
+
+        async def intercept(message):
+            nonlocal flush
+            if message["type"] == "http.response.start" and message["status"] == 200:
+                # Do not block StreamingResponse from iterating its lazy generator.
+                flush = asyncio.create_task(respond(message))
+                return
+            if flush is not None:
+                if not decision.done():
+                    decision.set_exception(
+                        RuntimeError("missing vLLM budget router hook")
+                    )
+                await flush
+            await send(message)
+
+        try:
+            await self.app(scope, receive, intercept)
+        finally:
+            del _pending[rid]
+            if flush is not None:
+                if not flush.done():
+                    flush.cancel()
+                await asyncio.gather(flush, return_exceptions=True)
+
 
 def eligible_for(request_id, dp):
-    if "dsabudget-" not in request_id:
-        return None
-    marker = re.search(r"dsabudget-([0-9a-f]{32})-([0-9]+)-warm", request_id)
+    marker = _ROUTE.search(request_id)
     if not marker:
         return None
-    directory = Path(os.environ["DSA_BENCH_ROUTE_DIR"]) / marker[1]
-    ticket = directory / marker[2]
-    data = json.loads(ticket.read_text())
-    ranks = data["eligible"]
-    if (
-        data["dp"] != dp
-        or not ranks
-        or any(type(r) is not int or not 0 <= r < dp for r in ranks)
-    ):
-        raise ValueError("budget warmup requires the configured full internal DP group")
-    return ticket, set(ranks)
+    entry = _pending.get(marker[0])
+    if entry is None or entry[0] != dp:
+        raise ValueError("missing budget middleware or wrong internal DP size")
+    return entry[1:]
 
 
 def acknowledge(selection, rank):
     if selection is None:
         return
-    ticket, ranks = selection
-    if rank not in ranks:
-        raise ValueError("vLLM selected a rank outside the token budget")
-    # Publish a complete result once. Duplicate dispatch must fail closed.
-    with ticket.with_suffix(".decision").open("x") as f:
-        f.write(str(rank))
-    os.link(ticket.with_suffix(".decision"), ticket.with_suffix(".rank"))
+    decision, ranks = selection
+    if rank not in ranks or decision.done():
+        raise ValueError("duplicate or ineligible budget route")
+    decision.set_result(rank)
 
 
 # Match the pinned router's selection loop. Keep scoring, tie-breaking, and

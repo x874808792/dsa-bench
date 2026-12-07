@@ -197,6 +197,9 @@ async def run_case(a, input_tokens, output_tokens, batch):
                     "benchmark_barrier": {"epoch_id": eid, "request_id": rid}
                 },
             }
+            output_events = []
+            if getattr(a, "token_ids", False):
+                payload["return_token_ids"] = True
             headers = dict(
                 api_headers,
                 **{
@@ -233,6 +236,14 @@ async def run_case(a, input_tokens, output_tokens, batch):
                         raise BarrierError(str(obj["error"]))
                     if obj.get("usage"):
                         usage = obj["usage"]
+                    choices = obj.get("choices")
+                    ids = choices[0].get("token_ids") if choices else None
+                    if (
+                        isinstance(ids, list)
+                        and ids
+                        and all(type(t) is int for t in ids)
+                    ):
+                        output_events.append([time.monotonic(), len(ids)])
                     if has_output(obj):
                         last = time.monotonic()
                         if first is None:
@@ -257,6 +268,7 @@ async def run_case(a, input_tokens, output_tokens, batch):
                 "prefill_rank": rank,
                 "decode_rank": rank,
                 "usage": usage,
+                "output_events": output_events,
                 "client_ttft_ms": (first - start) * 1000 if first else None,
                 "client_e2e_ms": (time.monotonic() - start) * 1000,
             }

@@ -39,25 +39,30 @@ def render(r, verbose=False):
         )
         if verbose:
             lines.append(
-                "Rank  请求数  输入总量  输入最大  目标输出(min/median/max)  实际输出总量  未缓存总量  首token跨度(ms)"
+                "Rank  请求数  输入总量  输入(min/median/max)  目标输出(min/median/max)  实际输出总量  未缓存总量  首token跨度(ms)"
             )
             for row in r["ranks"]:
                 lines.append(
-                    f"{row['rank']:>4} {row['requests']:>6} {row['input_sum']:>9} {row['input_max']:>8} "
+                    f"{row['rank']:>4} {row['requests']:>6} {row['input_sum']:>9} {row['input_min']}/{row['input_median']}/{row['input_max']} "
                     f"{row['output_min']}/{row['output_median']}/{row['output_max']} "
                     f"{row['actual_output_sum']} {row['uncached_sum']} {fmt(row['first_token_span_ms'])}"
                 )
     if "wave_preemptions" in r:
-        lines.append("正式轮服务端抢占计数增量（含同端点其他流量）: " + fmt(r["wave_preemptions"]))
+        lines.append(
+            "正式轮服务端抢占计数增量（含同端点其他流量）: "
+            + fmt(r["wave_preemptions"])
+        )
     if "mean_input_tokens" in client:
-        lines.append(f"全 Rank 成功请求 n={client['successful']} | 平均输入长度={fmt(client['mean_input_tokens'])} "
-                     f"平均实际输出长度={fmt(client['mean_output_tokens'])} tokens/请求")
+        lines.append(
+            f"全 Rank 成功请求 n={client['successful']} | 平均输入长度={fmt(client['mean_input_tokens'])} "
+            f"平均实际输出长度={fmt(client['mean_output_tokens'])} tokens/请求"
+        )
     for name, v in r.get("topology", {}).items():
         lines.append(f"{name}: DP{v['dp']} TP{v['tp']} PP{v.get('pp', 1)}（配置声明）")
     if r.get("error"):
         lines.append("ERROR: " + r["error"])
     lines += [
-        "指标（ms）                 count       mean        p50        p95        p99"
+        "指标（ms）                 count       mean        p50        p90        p95        p99"
     ]
     values = [
         ("E2E / client", client.get("e2e_ms", {})),
@@ -69,13 +74,18 @@ def render(r, verbose=False):
     for label, s in values:
         lines.append(
             f"{label:<26} {s.get('count', 0):>5} "
-            + " ".join(f"{fmt(s.get(k)):>10}" for k in ("mean", "p50", "p95", "p99"))
+            + " ".join(
+                f"{fmt(s.get(k)):>10}" for k in ("mean", "p50", "p90", "p95", "p99")
+            )
         )
     lines.append(
         "TPS（客户端输出窗口）: "
         + fmt(client.get("observation_window", {}).get("output_tps"))
         + " token/s；不是 Scheduler Decode TPS"
     )
+    window = client.get("observation_window", {})
+    if window.get("reason"):
+        lines.append("SSE: " + window["reason"])
     mtp = r.get("mtp", {})
     acceptance = perf.get("mtp_acceptance") if perf else mtp.get("acceptance")
     lines += [
@@ -107,7 +117,10 @@ def render(r, verbose=False):
                 subset = [v for v in r["requests"] if v.get("decode_rank") == rank]
                 lines.append(
                     f"  D{rank} 客户端请求分组（非 Scheduler 窗口）: "
-                    + json.dumps(client_summary(subset), ensure_ascii=False)
+                    + json.dumps(
+                        client_summary(subset, window=client.get("observation_window")),
+                        ensure_ascii=False,
+                    )
                 )
             if not ranks:
                 lines.append("  N/A：没有可验证的请求 Rank 映射")
@@ -116,11 +129,16 @@ def render(r, verbose=False):
         lines.append(
             f"KV trace: {trace['status']} | 覆盖 {trace['coverage']} | 丢事件 {trace['dropped_events_reported']}"
         )
-        for scope, label in (("operations", "逐操作"), ("per_request_sum", "每请求累计")):
+        for scope, label in (
+            ("operations", "逐操作"),
+            ("per_request_sum", "每请求累计"),
+        ):
             for name, value in trace.get("metadata", {}).get(scope, {}).items():
-                lines.append(f"  KV 元数据 {label} {name}: n={value['count']} "
-                             f"mean={fmt(value['mean'])} p50={fmt(value['p50'])} "
-                             f"p95={fmt(value['p95'])} p99={fmt(value['p99'])}")
+                lines.append(
+                    f"  KV 元数据 {label} {name}: n={value['count']} "
+                    f"mean={fmt(value['mean'])} p50={fmt(value['p50'])} "
+                    f"p95={fmt(value['p95'])} p99={fmt(value['p99'])}"
+                )
         if v := trace.get("kv_receive_total_ms"):
             lines.append(
                 f"  D 每请求 kv_receive_total_ms: n={v['count']} mean={fmt(v['mean'])} "
@@ -170,6 +188,7 @@ def render(r, verbose=False):
 def save_csv(path, r):
     client = r.get("client", {})
     perf = r.get("performance", {})
+    window = client.get("observation_window", {})
     mtp = r.get("mtp", {})
     row = {
         "case_id": r.get("case_id"),
@@ -185,6 +204,13 @@ def save_csv(path, r):
         "e2e_mean_ms": client.get("e2e_ms", {}).get("mean"),
         "ttft_mean_ms": client.get("ttft_ms", {}).get("mean"),
         "client_tpot_mean_ms": client.get("tpot_ms", {}).get("mean"),
+        "client_tpot_p90_ms": client.get("tpot_ms", {}).get("p90"),
+        "sse_tpot_mean_ms": window.get("tpot_ms", {}).get("mean"),
+        "sse_tpot_p90_ms": window.get("tpot_ms", {}).get("p90"),
+        "sse_output_tps": window.get("output_tps"),
+        "scheduler_tpot_p90_ms": perf.get(
+            "overall_tpot_observation_normalized_ms", {}
+        ).get("p90"),
         "scheduler_tpot_mean_ms": perf.get(
             "overall_tpot_observation_normalized_ms", {}
         ).get("mean"),
@@ -193,7 +219,9 @@ def save_csv(path, r):
         "mtp_acceptance": perf.get("mtp_acceptance") if perf else mtp.get("acceptance"),
     }
     for scope in ("operations", "per_request_sum"):
-        for metric, values in r.get("kv_trace", {}).get("metadata", {}).get(scope, {}).items():
+        for metric, values in (
+            r.get("kv_trace", {}).get("metadata", {}).get(scope, {}).items()
+        ):
             for stat, value in values.items():
                 row[f"trace.metadata.{scope}.{metric}.{stat}"] = value
     for stat, value in r.get("kv_trace", {}).get("kv_receive_total_ms", {}).items():

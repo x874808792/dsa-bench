@@ -13,17 +13,20 @@ def stats(values):
         count=len(values),
         mean=sum(values) / len(values) if values else None,
         p50=percentile(values, 0.5),
+        p90=percentile(values, 0.90),
         p95=percentile(values, 0.95),
         p99=percentile(values, 0.99),
     )
 
 
-def client_summary(rows, trim=0.1):
+def client_summary(rows, trim=0.1, *, window=None, expected=None, preemptions=None):
     ok = [r for r in rows if r["status"] == "PASSED"]
     duration = max((r["end"] for r in rows), default=0) - min(
         (r["start"] for r in rows), default=0
     )
-    observations = client_window(ok, trim)
+    observations = client_window(
+        rows, trim, window=window, expected=expected, preemptions=preemptions
+    )
     return {
         "observation_window": observations,
         "source": "client_sse_and_usage",
@@ -197,32 +200,62 @@ def mtp_delta(before, after):
     }
 
 
-def client_window(rows, trim=0.1):
+def client_window(rows, trim=0.1, *, window=None, expected=None, preemptions=None):
     unavailable = {
         "status": "UNAVAILABLE",
         "reason": "missing/incomplete streamed token-ID counts",
         "tpot_ms": stats([]),
         "output_tps": None,
     }
+    if window is not None and window["status"] != "AVAILABLE":
+        return dict(
+            unavailable, reason=window.get("reason", "global SSE window unavailable")
+        )
+    if (
+        expected is not None
+        and len(rows) != expected
+        or any(r.get("status", "PASSED") != "PASSED" for r in rows)
+    ):
+        return dict(unavailable, reason="missing or failed requests")
+    if preemptions:
+        return dict(
+            unavailable, status="INVALID", reason="preemptions during measurement"
+        )
     if not rows or any(
-        sum(n for _, n in r.get("output_events", [])) != r["usage"]["completion_tokens"]
+        not r.get("output_events")
+        or sum(n for _, n in r.get("output_events", []))
+        != r["usage"]["completion_tokens"]
         for r in rows
     ):
         return unavailable
-    start = min(r["output_events"][0][0] for r in rows)
-    end = max(r["output_events"][-1][0] for r in rows)
+    start = max(r["output_events"][0][0] for r in rows)
+    end = min(r["output_events"][-1][0] for r in rows)
     margin = (end - start) * trim
     start += margin
     end -= margin
+    if window is not None:
+        start, end, trim = (
+            window["window_start"],
+            window["window_end"],
+            window["trim_each_end"],
+        )
     if end <= start:
-        return unavailable
+        return dict(unavailable, reason="no common SSE output interval")
     samples = []
     tokens = 0
     for r in rows:
+        previous = len(samples)
         for a, b in zip(r["output_events"], r["output_events"][1:]):
             if start <= a[0] < b[0] <= end and b[1] > 0:
                 samples.append((b[0] - a[0]) * 1000 / b[1])
                 tokens += b[1]
+        if len(samples) == previous:
+            return dict(
+                unavailable,
+                reason="some requests lack a complete interval in the common SSE window",
+                window_start=start,
+                window_end=end,
+            )
     return {
         "status": "AVAILABLE" if samples else "UNAVAILABLE",
         "source": "client_sse_token_ids",
@@ -232,5 +265,5 @@ def client_window(rows, trim=0.1):
         "tpot_ms": stats(samples),
         "output_tokens": tokens,
         "output_tps": tokens / (end - start) if samples else None,
-        "note": "Whole-wave client output-span window; gaps/overlap/P work may remain. Not Scheduler Decode TPS. Pooled normalized request/chunk intervals, not device token emission.",
+        "note": "Trimmed intersection of all client output spans. Not Scheduler Decode TPS. Pooled normalized request/chunk intervals, not device token emission.",
     }
