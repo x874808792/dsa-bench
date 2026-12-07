@@ -10,3 +10,6 @@ logs/
 .bench/
 bench.yaml
 *.token
+
+# Local benchmark datasets
+/token_datasets/
