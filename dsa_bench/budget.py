@@ -4,7 +4,7 @@ import asyncio
 import json
 import httpx
 
-from . import plan
+from . import plan, budget_cost as bc
 from .client import request
 from .config import endpoints
 
@@ -12,7 +12,11 @@ from .config import endpoints
 async def discover(c, case_id, headers, emit):
     role = c["topology"]["mixed"]
     dp = role["dp"]
-    budget = c["test"]["rank_token_budget"]
+    cfg = c["test"].get("kvaf_budget")
+    budgets = bc.capacities(cfg) if cfg else [c["test"]["rank_token_budget"]] * dp
+    tokens = [0] * dp
+    skipped = 0
+    scanned = bc.histogram()
     used = [0] * dp
     counts = [0] * dp
     rows = []
@@ -26,14 +30,24 @@ async def discover(c, case_id, headers, emit):
         tasks = []
         try:
             async with asyncio.timeout(timeout):
-                for row in plan.candidates(c):
-                    cost = len(row["prompt_token_ids"]) + row["output_tokens"]
-                    eligible = [r for r in range(dp) if used[r] + cost <= budget]
+                for row in plan.candidates(c, scanned if cfg else None):
+                    length = len(row["prompt_token_ids"]) + row["output_tokens"]
+                    cost = length
+                    if cfg:
+                        row["kvaf"] = bc.estimate(row, cfg)
+                        cost = row["kvaf"]["total_hbm_bytes"]
+                    eligible = [r for r in range(dp) if used[r] + cost <= budgets[r]]
                     if not eligible:
+                        if cfg and cfg["fill_policy"] == "skip_no_fit":
+                            skipped += 1
+                            # Let pending warmups drain while scanning the tail of a large dataset.
+                            await asyncio.sleep(0)
+                            continue
                         stop = dict(
                             reason="next_request_does_not_fit",
                             sample_id=row["sample_id"],
-                            reserved_tokens=cost,
+                            reserved_tokens=length,
+                            **({"required_bytes": cost} if cfg else {}),
                         )
                         break
                     i = len(rows)
@@ -77,9 +91,11 @@ async def discover(c, case_id, headers, emit):
                     row.update(target_rank=rank, rank_order=counts[rank])
                     rows.append(row)
                     counts[rank] += 1
+                    tokens[rank] += length
                     used[rank] += cost
+                    unit = "HBM bytes" if cfg else "tokens"
                     emit(
-                        f"[WARMUP] {row['sample_id']} → R{rank}  {used[rank]}/{budget} tokens"
+                        f"[WARMUP] {row['sample_id']} → R{rank}  {used[rank]}/{budgets[rank]} {unit}"
                     )
                 for task in tasks:
                     result = await task
@@ -95,8 +111,14 @@ async def discover(c, case_id, headers, emit):
     header = dict(
         **plan.signature(c),
         dataset_seed=c["data"]["dataset_seed"],
-        reserved_tokens_by_rank=used,
+        reserved_tokens_by_rank=tokens,
         requests_by_rank=counts,
         stop=stop,
     )
+    if cfg:
+        header.update(
+            kvaf_summary=bc.summarize(cfg, rows),
+            skipped_no_fit=skipped,
+            scanned_lengths=scanned,
+        )
     return dict(**header, plan_hash=plan.plan_hash(header, rows)), rows

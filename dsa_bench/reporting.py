@@ -30,13 +30,43 @@ def render(r, verbose=False):
     if r.get("plan"):
         header = r["plan"]
         lines[1] = f"Input=原长 Output={header['output_range']} | " + (
-            f"每 Rank token 预算={header['rank_token_budget']}"
+            "KVAF HBM 预算"
+            if "kvaf_summary" in r
+            else f"每 Rank token 预算={header['rank_token_budget']}"
             if "rank_token_budget" in header
             else f"每 Rank 目标 BS={r.get('batch')}"
         )
         lines.append(
             f"dataset_seed={header['dataset_seed']} plan_hash={header['plan_hash']}"
         )
+        if hbm := r.get("kvaf_summary"):
+            total = hbm["total"]
+            lines.append(
+                f"预计 HBM KV {total['total_hbm_bytes'] / 2**30:.3f}/{total['budget_bytes'] / 2**30:.3f} GiB ({total['utilization']:.2%}) | 卸载 {total['offloaded_requests']}/{total['requests']} | 源 Plan 跳过 {header.get('skipped_no_fit', 'N/A')}"
+            )
+            if verbose:
+                lines.append(
+                    "Rank 请求数 卸载数  Main/MiB  Indexer/MiB  MTP/MiB  HBM合计/MiB  预算/MiB  使用率（估算）"
+                )
+                for v in hbm["ranks"]:
+                    parts = " ".join(
+                        f"{v[k] / 2**20:10.2f}"
+                        for k in (
+                            "main_kv_bytes",
+                            "indexer_kv_bytes",
+                            "mtp_kv_bytes",
+                            "total_hbm_bytes",
+                            "budget_bytes",
+                        )
+                    )
+                    lines.append(
+                        f"{v['rank']:>4} {v['requests']:>6} {v['offloaded_requests']:>6} {parts} {v['utilization']:.2%}"
+                    )
+                if header.get("scanned_lengths"):
+                    lines.append(
+                        f"已扫描输入长度分布（条） {header['scanned_lengths']}"
+                    )
+                lines.append(f"入选输入长度分布（条） {hbm['selected_lengths']}")
         if verbose:
             lines.append(
                 "Rank  请求数  输入总量  输入(min/median/max)  目标输出(min/median/max)  实际输出总量  未缓存总量  首token跨度(ms)"
@@ -218,6 +248,8 @@ def save_csv(path, r):
         "decode_window_tps": perf.get("global_decode_tps"),
         "mtp_acceptance": perf.get("mtp_acceptance") if perf else mtp.get("acceptance"),
     }
+    if hbm := r.get("kvaf_summary"):
+        row.update({"kvaf_estimated_" + k: v for k, v in hbm["total"].items()})
     for scope in ("operations", "per_request_sum"):
         for metric, values in (
             r.get("kv_trace", {}).get("metadata", {}).get(scope, {}).items()

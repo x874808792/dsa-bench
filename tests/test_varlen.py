@@ -44,7 +44,8 @@ def test_seeds_and_config(tmp_path):
         load(cfg, {"batch": 8})
 
 
-def test_live_budget_and_replay(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("kvaf", [False, True])
+def test_live_budget_and_replay(tmp_path, monkeypatch, capsys, kvaf):
     monkeypatch.delenv("DSA_BENCH_ROUTE_DIR", raising=False)
 
     class Tracking(Handler):
@@ -80,6 +81,13 @@ def test_live_budget_and_replay(tmp_path, monkeypatch, capsys):
         thread.start()
         try:
             cfg = setup_case(tmp_path, server.server_port)
+            if kvaf:
+                raw = yaml.safe_load(cfg.read_text())
+                raw["test"].pop("rank_token_budget")
+                raw["test"]["kvaf_budget"] = dict(
+                    available_kv_gib=[0.016, 0.024], kvaf_resident_kv=32, kvaf_hot_kv=8
+                )
+                cfg.write_text(yaml.safe_dump(raw))
             for args in ([], ["--replay-plan", str(tmp_path / "saved.jsonl")]):
                 if args:
                     (tmp_path / "data.jsonl").unlink()
@@ -89,6 +97,12 @@ def test_live_budget_and_replay(tmp_path, monkeypatch, capsys):
                 summary = json.loads(report.read_text())
                 path = report.parent / "plan.jsonl"
                 header, rows = plan.replay(load(cfg), path)
+                if kvaf:
+                    from dsa_bench.reporting import render
+
+                    assert header["requests_by_rank"] == [2, 3]
+                    assert summary["kvaf_summary"] == header["kvaf_summary"]
+                    assert "预计 HBM" in render(summary, True)
                 assert len(Tracking.calls) == 2 * len(rows)
                 assert summary["apc"]["verified"]
                 assert summary["client"]["mean_input_tokens"] == sum(
@@ -103,7 +117,9 @@ def test_live_budget_and_replay(tmp_path, monkeypatch, capsys):
                         for r in rows
                         if r["target_rank"] == rank
                     )
-                    assert 0 < reserved == header["reserved_tokens_by_rank"][rank] <= 75
+                    assert 0 < reserved == header["reserved_tokens_by_rank"][rank]
+                    if not kvaf:
+                        assert reserved <= 75
                 saved = tmp_path / "saved.jsonl"
                 if args:
                     assert path.read_bytes() == saved.read_bytes()

@@ -348,7 +348,7 @@ dsa-bench run --config runs/native/bench.yaml --input 131072 --output 1024 --bat
 <a id="native-varlen"></a>
 ### 混部变长输入与变长输出
 
-变长 Native APC 用每 Rank 的逻辑 token 预算控制本轮负载。复制 [变长配置](examples/native-apc-varlen.yaml)，设置统一的内部 DP 服务入口、实际 DP、模型长度、数据集路径和 `test.rank_token_budget`。移除旧配置的 `test.batch`、`data.rank_assignment`。原版 vLLM-Ascend 和 KVAF 混部使用同一个 vLLM Core 路由挂钩。预算示例 100 万 tokens，实际取值需按部署容量确定。
+变长 Native APC 支持原版逻辑 token 预算和 [KVAF HBM 预算](examples/kvaf-varlen.yaml)。以下先介绍原版和共用路由配置。复制 [变长配置](examples/native-apc-varlen.yaml)，设置统一的内部 DP 服务入口、实际 DP、模型长度、数据集路径和 `test.rank_token_budget`。移除旧配置的 `test.batch`、`data.rank_assignment`。原版 vLLM-Ascend 和 KVAF 混部使用同一个 vLLM Core 路由挂钩。预算示例 100 万 tokens，实际取值需按部署容量确定。
 
 多 Rank 在线选样时，在客户端和每个 vLLM API 环境更新到同一版本。在 vLLM API 容器的仓库根目录执行以下命令。原版和 KVAF 都要定位到实际导入的 vLLM Core，挂钩适配 `ced6857afa` 的内部 DP 评分循环。已有同版本路由补丁可以重复执行安装命令。
 
@@ -377,9 +377,59 @@ dsa-bench run --config "$CFG" --replay-plan "$PLAN" --verbose
 dsa-bench plan --config bench-varlen.yaml --out plans/budget-1024.jsonl
 ```
 
-首个无法放入任何 Rank 的合格请求会终止选样，保留剩余预算；也可能先耗尽数据集。使用 `--verbose` 查看每个 Rank 输入长度的 min/median/max，JSON 报告也保留这些值。plan 记录停止原因、各 Rank 请求条数与预留总量。所有 warmup 成功后写出 v2 plan，再按相同 rank 和 salt 一次并发提交正式请求。回放在目标部署重新预热，使用该轮的新 salt；无需原数据集。旧版等 BS 的 v1 变长 plan 不适用于此场景。固定长度 Native APC 继续使用每 Rank BS。
+原版 Token 模式下，首个无法放入任何 Rank 的合格请求会终止选样，保留剩余预算；也可能先耗尽数据集。使用 `--verbose` 查看每个 Rank 输入长度的 min/median/max，JSON 报告也保留这些值。plan 记录停止原因、各 Rank 请求条数与预留总量。所有 warmup 成功后写出 v2 plan，再按相同 rank 和 salt 一次并发提交正式请求。回放在目标部署重新预热，使用该轮的新 salt；无需原数据集。旧版等 BS 的 v1 变长 plan 不适用于此场景。固定长度 Native APC 继续使用每 Rank BS。
 
 沿用每条请求的 APC `max_uncached` 校验。汇总的平均输入和实际输出长度为所有 Rank 正式成功请求的 usage 总和分别除以成功请求数。客户端集中放行后由 vLLM Scheduler 决定实际 batch；客户端窗口吞吐反映输出到达情况。抢占观测取配置的 metrics 端点在正式轮的计数增量，含同时段其他流量，计数缺失显示 N/A；抢占不影响通过条件。逻辑预算不等价于物理 HBM 占用。卸载时删除启动参数中的 BudgetRouteMiddleware，运行 `python -m dsa_bench.budget_route --vllm-root /vllm-workspace/vllm --restore` 后重启 API。
+
+#### KVAF 变长序列按 HBM 容量选样
+
+适用于 GLM 的 PD 混部、TP1、PP1。原版继续用 `test.rank_token_budget`。KVAF 使用 `test.kvaf_budget`，两者必须二选一。定长测试不变。选样沿用上面的内部 DP 路由挂钩和 HTTP 中间件，不需要共享目录。仅更新预算算法时，已经部署 HTTP 路由版的服务可继续使用。首次部署先按上节安装挂钩，在 vLLM 命令加入 `--middleware dsa_bench.budget_route.BudgetRouteMiddleware` 并重启 API。KVAF 卸载和 APC 需在服务端单独启用。
+
+1. 在仓库根目录安装客户端，复制 [DP16 配置示例](examples/kvaf-varlen.yaml)。使用本地 JSONL 数据集，路径相对于配置文件。
+2. 将服务地址、模型名、DP、上下文限制、KV 参数和数据路径改为实值。示例中的 10 GiB、32768 和 4096 只用于演示。客户端不会探测设备内存或修改服务端阈值。
+3. 从保守的预算开始运行。检查各 Rank 的请求数、估算 HBM、服务端峰值、APC、抢占和 SSE 窗口。逐档提高 utilization 时重新选样，固定 Plan 只会重放同一批请求。
+
+```bash
+python -m pip install -e .
+cp examples/kvaf-varlen.yaml bench-kvaf-varlen.yaml
+# 先编辑 bench-kvaf-varlen.yaml，再运行
+dsa-bench run --config bench-kvaf-varlen.yaml --dataset-seed 1024 --verbose
+```
+
+按原始输入长度 I 判断卸载。令 O 为本条正式目标输出长度，Warmup 只生成 1 token 也按 O 预留。align 将长度向上取整到 block_size 的倍数。
+
+```text
+L = align(I + O + lookahead_tokens)
+M = L                                  当 I <= kvaf_resident_kv
+M = align(kvaf_hot_kv + extra_hot_tokens) 当 I > kvaf_resident_kv
+HBM bytes = 132 × 21 × L + 788 × L + 656 × 78 × M
+每卡预算 bytes = floor(available_kv_gib × 2^30 × utilization)
+```
+
+| test.kvaf_budget 参数 | 配置说明 |
+|---|---|
+| available_kv_gib | 必填。三类 KV 实际可用的 HBM 总空间，单位 GiB。统一数值或按 Rank 0 到 DP−1 依次填写，例如 DP4 可填 [10, 9.8, 10, 9.5]。不要填整卡容量、DDR 池或虚拟 KV 容量 |
+| kvaf_resident_kv / kvaf_hot_kv | 必填。与服务端的驻留阈值和 Hot KV 长度一致，单位 token |
+| utilization | 取值 (0, 1]，省略时 0.9，示例从 0.8 开始 |
+| block_size / extra_hot_tokens | 默认各 128。前者是对齐粒度，后者是卸载请求的额外主 KV 长度 |
+| lookahead_tokens | 默认 0。按实际分配配置额外前瞻长度，避免重复预留 |
+| fill_policy | 默认 skip_no_fit，放不下就跳过并继续扫描。first_no_fit 遇到第一条无处放置的合格请求就停止 |
+
+请求按 seed 顺序到达，服务端仅在剩余字节数足够的 Rank 中评分，确认后扣账。整个测试批次不回收预留。跳过请求可能改变长度分布，也不能保证全局最大 BS。比较 `scanned_lengths`（已扫描，含上下文超限样本）和 `kvaf_summary.selected_lengths`（入选），区间左闭右开，512K 计入最后一档，另列范围外样本。first_no_fit 只统计扫描到的前缀。
+
+**容量边界** 这套估算假定三类 KV 共用容量，使用上述固定系数和统一对齐粒度。它不校验独立缓存池、共享 DDR 容量、并发 Prefill 临时峰值或其他流量。请单独核对这些限制及 max-num-seqs。计划请求数超过执行槽位时可能排队，SSE 共同窗口也可能不存在。预算不能保证零 OOM 或零抢占。
+
+**生成和回放** 直接 run 已自动保存 Plan。也可以单独执行在线 Warmup，输出路径须尚不存在。
+
+```bash
+mkdir -p plans
+dsa-bench plan --config bench-kvaf-varlen.yaml --dataset-seed 1024 --out plans/kvaf-1024.jsonl
+dsa-bench run --config bench-kvaf-varlen.yaml --replay-plan plans/kvaf-1024.jsonl --verbose
+```
+
+KVAF 新建 v3 Plan，逐请求的 kvaf 字段记录三类字节数和卸载标志，reserved_tokens_by_rank 仍然表示逻辑长度。KVAF 也能回放原版 v2 Plan。回放先验原始哈希、模型、拓扑、输出范围和源预留，再按目标 YAML 重新估算，超限则在预热前拒绝，不改 Rank 或删请求。原版 Token 模式继续接收匹配预算的 v2 Plan。对比时查看 summary.json 顶层 kvaf_summary（目标估算），plan 内的统计和哈希保留来源值。每 Rank 明细见 ranks，总量见 total，CSV 汇总字段以 kvaf_estimated_ 开头。
+
+
 
 <a id="lb"></a>
 ## 7. 部署和测试：PD 分离 Load Balance
@@ -1019,7 +1069,8 @@ dsa-bench install --kvaf-root /path/to/KVAF-Develop --restore
 | `data.text_field` | prompt | 文本字段名；无该字段可读取 text |
 | `data.length_policy` | exact | exact 要求长度相等；truncate 明确允许截短更长行，不补齐短行；变长 APC 使用 preserve 保留原长 |
 | `data.dataset_seed` | 1024 | 变长 APC 抽样顺序和每个样本的目标输出长度 |
-| `test.rank_token_budget` | 变长必填 | 单个 Rank 的输入和正式输出累计预留上限 |
+| `test.kvaf_budget` | 变长二选一 | GLM KVAF 每 Rank HBM 容量预算，见 KVAF 变长示例 |
+| `test.rank_token_budget` | 变长二选一 | 单个 Rank 的输入和正式输出累计预留上限 |
 | `test.output_range` | 变长必填 | 每条请求在 min 到 max 之间抽取目标输出长度，含两端 |
 | `test.max_model_len` | 变长可取 mixed.max_model_len | 按输入长度加该样本目标输出筛选 |
 | `data.seed` | 1024 | 合成输入随机种子 |

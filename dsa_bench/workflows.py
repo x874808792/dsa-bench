@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import httpx
 from .config import endpoints
-from . import plan
+from . import plan, budget_cost as bc
 from .data import prepare
 from .client import request
 from .metrics import (
@@ -324,8 +324,11 @@ async def sweep(c, emit, completed):
                 "config": snapshot_config,
                 "benchmark_version": "1.0.0",
             }
+            kvaf = c["test"].get("kvaf_budget")
             load_label = (
-                f"每 Rank token 预算={c['test']['rank_token_budget']}"
+                f"KVAF HBM 预算 GiB={[round(n / bc.GIB, 3) for n in bc.capacities(kvaf)]}"
+                if kvaf
+                else f"每 Rank token 预算={c['test']['rank_token_budget']}"
                 if variable
                 else f"{'全局并发' if lb else '每 Rank 目标 BS'}={level}"
             )
@@ -352,6 +355,8 @@ async def sweep(c, emit, completed):
                     else:
                         header, planned = await discover(c, eid, api_headers(c), emit)
                         already_warm = True
+                    if kvaf:
+                        metadata["kvaf_summary"] = bc.summarize(kvaf, planned)
                     count = len(planned)
                     plan.write(directory / "plan.jsonl", header, planned)
                     metadata.update(
@@ -361,7 +366,7 @@ async def sweep(c, emit, completed):
                     )
                     emit(
                         f"[PLAN] seed={header['dataset_seed']} hash={header['plan_hash']} "
-                        f"各 Rank 预留 {header['reserved_tokens_by_rank']} | {directory / 'plan.jsonl'}"
+                        f"各 Rank 逻辑 tokens {header['reserved_tokens_by_rank']} | {directory / 'plan.jsonl'}"
                     )
                     prompts = [row["prompt_token_ids"] for row in planned]
                 else:

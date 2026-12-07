@@ -7,6 +7,7 @@ from pathlib import Path
 from statistics import median
 
 from .data import tokenizer
+from . import budget_cost as bc
 
 
 def canonical(obj):
@@ -32,7 +33,7 @@ def plan_hash(header, rows):
     return digest.hexdigest()
 
 
-def candidates(c):
+def candidates(c, scanned=None):
     """Shuffle file offsets; only materialize token arrays for the sampled prefix."""
     data, test = c["data"], c["test"]
     seen = set()
@@ -63,6 +64,8 @@ def candidates(c):
                 ids = tok.encode(text, add_special_tokens=False)
             if not valid_ids(ids):
                 raise ValueError(f"{sid}: invalid token IDs")
+            if scanned is not None:
+                bc.observe(scanned, len(ids))
             limits = test["output_range"]
             output = rng(data["dataset_seed"], "output", sid).randint(
                 limits["min"], limits["max"]
@@ -73,13 +76,18 @@ def candidates(c):
 
 def signature(c):
     role = c["topology"]["mixed"]
+    cfg = c["test"].get("kvaf_budget")
+    mode = (
+        dict(version=3, budget_mode="kvaf_hbm", kvaf_budget=cfg)
+        if cfg
+        else dict(version=2, rank_token_budget=c["test"]["rank_token_budget"])
+    )
     return dict(
-        version=2,
+        **mode,
         model=c["model"],
         dp=role["dp"],
         tp=role["tp"],
         pp=role["pp"],
-        rank_token_budget=c["test"]["rank_token_budget"],
         output_range=c["test"]["output_range"],
     )
 
@@ -99,10 +107,22 @@ def replay(c, path):
     expected = header.pop("plan_hash")
     if plan_hash(header, rows) != expected:
         raise ValueError("replay plan hash mismatch")
-    if any(header.get(k) != v for k, v in signature(c).items()):
-        raise ValueError(
-            "replay needs matching version-2 budget, topology, model and output range"
-        )
+    sig = signature(c)
+    if header.get("version") not in (2, 3) or any(
+        header.get(k) != sig[k] for k in ("model", "dp", "tp", "pp", "output_range")
+    ):
+        raise ValueError("replay needs matching topology, model and output range")
+    target = c["test"].get("kvaf_budget")
+    if header["version"] == 2:
+        limit = header.get("rank_token_budget")
+        if (
+            type(limit) is not int
+            or limit <= 0
+            or (not target and limit != sig["rank_token_budget"])
+        ):
+            raise ValueError("replay needs matching version-2 budget")
+    elif not target or header.get("budget_mode") != "kvaf_hbm":
+        raise ValueError("v3 plan requires kvaf_budget")
     if not rows:
         raise ValueError("empty budget plan")
     seen = set()
@@ -132,13 +152,19 @@ def replay(c, path):
             raise ValueError(f"invalid replay plan row {sid!r}")
         counts[rank] += 1
         usage[rank] += len(ids) + output
-        if usage[rank] > header["rank_token_budget"]:
+        if header["version"] == 2 and usage[rank] > header["rank_token_budget"]:
             raise ValueError(f"rank {rank} exceeds its token budget")
         seen.add(sid)
     if counts != header.get("requests_by_rank") or usage != header.get(
         "reserved_tokens_by_rank"
     ):
         raise ValueError("plan reservation totals mismatch")
+    if header["version"] == 3:
+        source = bc.normalize(header.get("kvaf_budget"), header["dp"])
+        if bc.summarize(source, rows, verify=True) != header.get("kvaf_summary"):
+            raise ValueError("plan KVAF totals mismatch")
+    if target:
+        bc.summarize(target, rows)
     return dict(**header, plan_hash=expected), rows
 
 

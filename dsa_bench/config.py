@@ -57,6 +57,7 @@ FIELDS = {
         "timeout",
         "repeat",
         "rank_token_budget",
+        "kvaf_budget",
         "output_range",
         "max_model_len",
     },
@@ -206,7 +207,13 @@ def load(path="bench.yaml", overrides=None):
         c["test"]["max_model_len"] = limit
         if type(c["data"].setdefault("dataset_seed", 1024)) is not int:
             raise ValueError("dataset_seed requires an integer")
-        positive(c["test"].get("rank_token_budget"), "rank_token_budget")
+        if "kvaf_budget" in c["test"]:
+            if "rank_token_budget" in c["test"]:
+                raise ValueError(
+                    "choose exactly one of kvaf_budget and rank_token_budget"
+                )
+        else:
+            positive(c["test"].get("rank_token_budget"), "rank_token_budget")
         if "batch" in c["test"]:
             raise ValueError("remove test.batch / --batch for token-budget warmup")
         if c["topology"]["mixed"].get("routing") != "header":
@@ -218,6 +225,7 @@ def load(path="bench.yaml", overrides=None):
         or "max_model_len" in c["test"]
         or "dataset_seed" in c["data"]
         or "rank_token_budget" in c["test"]
+        or "kvaf_budget" in c["test"]
     ):
         raise ValueError("variable-length options require length_policy: preserve")
     for key in (
@@ -326,6 +334,13 @@ def load(path="bench.yaml", overrides=None):
     if c.get("tokenizer"):
         c["tokenizer"] = str((path.parent / c["tokenizer"]).resolve())
     c["_config_path"] = str(path)
+    if "kvaf_budget" in c["test"]:
+        from .budget_cost import normalize
+
+        role = c["topology"]["mixed"]
+        if role["tp"] != 1 or role["pp"] != 1:
+            raise ValueError("GLM KVAF estimator requires TP1 PP1")
+        c["test"]["kvaf_budget"] = normalize(c["test"]["kvaf_budget"], role["dp"])
     return c
 
 

@@ -1,0 +1,39 @@
+# GLM TP1 PP1，数值仅作示例。复制到仓库根目录后按实际部署修改。
+version: 1
+scenario: native-apc
+model: glm
+tokenizer: /home/models/glm5-mtp-4l
+topology:
+  mixed:
+    url: http://141.62.38.24:8090
+    routing: header
+    dp: 16
+    tp: 1
+    pp: 1
+data:
+  source: jsonl
+  path: ./token_datasets/A_random_no_prefix.native.jsonl
+  length_policy: preserve
+  dataset_seed: 1024
+test:
+  kvaf_budget:
+    available_kv_gib: 10  # 每 Rank 可分给三类 KV 的 HBM，或按 Rank 顺序填 dp 个值
+    utilization: 0.80
+    kvaf_resident_kv: 32768
+    kvaf_hot_kv: 4096
+    block_size: 128
+    extra_hot_tokens: 128
+    lookahead_tokens: 0
+    fill_policy: skip_no_fit
+  output_range: {min: 512, max: 1024}
+  max_model_len: 526336
+  timeout: 7200
+  repeat: 1
+apc:
+  max_uncached: 512
+metrics:
+  token_ids: true
+  trim: 0.1
+trace:
+  mode: "off"
+results: ./results
