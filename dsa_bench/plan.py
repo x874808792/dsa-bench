@@ -33,6 +33,19 @@ def plan_hash(header, rows):
     return digest.hexdigest()
 
 
+def dataset_tokens(c, row, sid, tok):
+    ids = row.get("prompt_token_ids", row.get("question"))
+    if ids is None:
+        text = row.get(c["data"]["text_field"], row.get("text"))
+        if not isinstance(text, str):
+            raise ValueError(f"{sid}: expected text or token IDs")
+        tok = tok or tokenizer(c.get("tokenizer"))
+        ids = tok.encode(text, add_special_tokens=False)
+    if not valid_ids(ids):
+        raise ValueError(f"{sid}: invalid token IDs")
+    return ids, tok
+
+
 def candidates(c, scanned=None):
     """Shuffle file offsets; only materialize token arrays for the sampled prefix."""
     data, test = c["data"], c["test"]
@@ -55,15 +68,7 @@ def candidates(c, scanned=None):
             if not isinstance(sid, str) or not sid or sid in seen:
                 raise ValueError(f"invalid or duplicate sample_id {sid!r}")
             seen.add(sid)
-            ids = row.get("prompt_token_ids", row.get("question"))
-            if ids is None:
-                text = row.get(data["text_field"], row.get("text"))
-                if not isinstance(text, str):
-                    raise ValueError(f"{sid}: expected text or token IDs")
-                tok = tok or tokenizer(c.get("tokenizer"))
-                ids = tok.encode(text, add_special_tokens=False)
-            if not valid_ids(ids):
-                raise ValueError(f"{sid}: invalid token IDs")
+            ids, tok = dataset_tokens(c, row, sid, tok)
             if scanned is not None:
                 bc.observe(scanned, len(ids))
             limits = test["output_range"]
@@ -71,7 +76,12 @@ def candidates(c, scanned=None):
                 limits["min"], limits["max"]
             )
             if len(ids) + output <= test["max_model_len"]:
-                yield dict(sample_id=sid, prompt_token_ids=ids, output_tokens=output)
+                yield dict(
+                    sample_id=sid,
+                    dataset_row=index,
+                    prompt_token_ids=ids,
+                    output_tokens=output,
+                )
 
 
 def signature(c):
@@ -209,3 +219,89 @@ def rank_summary(plan, measured=()):
             )
         )
     return result
+
+
+def dataset_rows(path):
+    with Path(path).open("rb") as source:
+        number = 0
+        for line in source:
+            if line.strip():
+                number += 1
+                yield number, line
+
+
+def substitute_dataset(c, header, rows, path):
+    """Match by original nonblank row number, including pre-row-number plans."""
+    by_number = {}
+    legacy = {}
+    for i, row in enumerate(rows):
+        if "dataset_row" in row:
+            number = row["dataset_row"]
+            if type(number) is not int or number < 1 or number in by_number:
+                raise ValueError(f"invalid or duplicate dataset_row {number}")
+            by_number[number] = i
+        else:
+            legacy[row["sample_id"]] = i
+    tok = None
+    if legacy:
+        original = Path(c["data"]["path"])
+        if not original.is_file():
+            raise ValueError("legacy plan needs the original A JSONL at data.path")
+        matched = set()
+        for number, line in dataset_rows(original):
+            record = json.loads(line)
+            sid = record.get("sample_id", f"row-{number}")
+            if sid in legacy:
+                ids, tok = dataset_tokens(c, record, sid, tok)
+                i = legacy[sid]
+                if (
+                    sid in matched
+                    or number in by_number
+                    or ids != rows[i]["prompt_token_ids"]
+                ):
+                    raise ValueError(f"original dataset does not match plan for {sid}")
+                by_number[number] = i
+                matched.add(sid)
+        if len(matched) != len(legacy):
+            raise ValueError("original dataset missing plan samples")
+    # Replace each prompt in place so a large replay does not hold both datasets.
+    pending = dict(by_number)
+    for number, line in dataset_rows(path):
+        i = pending.pop(number, None)
+        if i is None:
+            continue
+        row = rows[i]
+        ids, tok = dataset_tokens(c, json.loads(line), row["sample_id"], tok)
+        if len(ids) != len(row["prompt_token_ids"]):
+            raise ValueError(f"replacement row {number}: input length mismatch")
+        row.update(dataset_row=number, prompt_token_ids=ids)
+        if not pending:
+            break
+    if pending:
+        raise ValueError(f"replacement dataset missing row {min(pending)}")
+    derived = dict(header)
+    derived.update(
+        source_plan_hash=derived.pop("plan_hash"),
+        replay_dataset=Path(path).name,
+        warmup_policy="rank-longest-prefix",
+    )
+    derived["plan_hash"] = plan_hash(derived, rows)
+    return derived, rows
+
+
+def longest_prefix_indices(rows):
+    longest = {}
+    for i, row in enumerate(rows):
+        rank = row["target_rank"]
+        if rank not in longest or len(row["prompt_token_ids"]) > len(
+            rows[longest[rank]]["prompt_token_ids"]
+        ):
+            longest[rank] = i
+    for row in rows:
+        prompt = row["prompt_token_ids"]
+        rank = row["target_rank"]
+        if rows[longest[rank]]["prompt_token_ids"][: len(prompt)] != prompt:
+            raise ValueError(
+                f"rank {rank}: {row['sample_id']} is not a token prefix of the longest request"
+            )
+    return list(longest.values())

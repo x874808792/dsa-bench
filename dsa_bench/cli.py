@@ -43,6 +43,11 @@ def parser():
             group.add_argument("--dataset-seed", type=int)
             if name == "run":
                 group.add_argument("--replay-plan", type=Path)
+                s.add_argument(
+                    "--replay-dataset",
+                    type=Path,
+                    help="replace plan prompts by aligned JSONL rows and warm the longest prefix per rank",
+                )
             else:
                 s.add_argument("--out", type=Path, required=True)
 
@@ -171,6 +176,10 @@ def main(argv=None):
             )
         }
         c = load(a.config, overrides if a.command in ("run", "plan") else None)
+        if getattr(a, "replay_dataset", None):
+            if not a.replay_plan:
+                raise ValueError("--replay-dataset requires --replay-plan")
+            c["_replay_dataset"] = a.replay_dataset
         if a.command == "plan" or getattr(a, "replay_plan", None):
             if c["data"]["length_policy"] != "preserve":
                 raise ValueError("budget plan/replay requires length_policy: preserve")

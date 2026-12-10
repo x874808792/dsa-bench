@@ -49,6 +49,7 @@ async def plain_case(
     report_sink=None,
     planned=None,
     already_warm=False,
+    warm_indices=None,
 ):
     native = c["scenario"] == "native-apc"
     rows = []
@@ -71,7 +72,9 @@ async def plain_case(
                 1 if warm else target_output,
                 rid,
                 headers={**api_headers(c), **route},
-                salt=case_id + f"-{i}",
+                salt=f"{case_id}-r{rank}"
+                if warm_indices is not None
+                else f"{case_id}-{i}",
                 timeout=c["test"]["timeout"],
                 token_ids=c["metrics"]["token_ids"],
             )
@@ -89,14 +92,27 @@ async def plain_case(
                 )
             return r
 
+        warm_stats = {}
         if native and not already_warm:
-            emit(f"[WARMUP] 独立前缀 {len(prompts)} 条")
-            warm = await asyncio.gather(*(one(i, True) for i in range(len(prompts))))
+            indices = range(len(prompts)) if warm_indices is None else warm_indices
+            policy = "per-request" if warm_indices is None else "rank-longest-prefix"
+            emit(f"[WARMUP] {policy} {len(indices)} 条")
+            started = time.monotonic()
+            warm = await asyncio.gather(*(one(i, True) for i in indices))
+            warm_stats = {
+                "warmup_stats": dict(
+                    policy=policy,
+                    requests=len(indices),
+                    input_tokens=sum(len(prompts[i]) for i in indices),
+                    elapsed_seconds=time.monotonic() - started,
+                )
+            }
             if any(r["status"] != "PASSED" for r in warm):
                 return {
                     "status": "FAILED",
                     "error": "APC warmup failed",
                     "warmup": warm,
+                    **warm_stats,
                     "requests": [],
                     "client": client_summary([]),
                     "warnings": warnings,
@@ -236,6 +252,7 @@ async def plain_case(
             ),
             "warnings": warnings,
             "apc": apc,
+            **warm_stats,
             "batch_status": "UNAVAILABLE" if native else "NOT_APPLICABLE",
             "scheduler_reason": "Scheduler step telemetry is not collected by this client workflow; concurrency is not actual BS",
         }
@@ -347,11 +364,18 @@ async def sweep(c, emit, completed):
                     baseline = offsets(trace_paths)
                 planned = None
                 already_warm = False
+                warm_indices = None
                 if variable:
                     from .budget import discover
 
                     if source := c.get("_replay_plan"):
                         header, planned = plan.replay(c, source)
+                        if replacement := c.get("_replay_dataset"):
+                            header, planned = plan.substitute_dataset(
+                                c, header, planned, replacement
+                            )
+                        if header.get("warmup_policy") == "rank-longest-prefix":
+                            warm_indices = plan.longest_prefix_indices(planned)
                     else:
                         header, planned = await discover(c, eid, api_headers(c), emit)
                         already_warm = True
@@ -395,6 +419,7 @@ async def sweep(c, emit, completed):
                         report_sink=metadata,
                         planned=planned,
                         already_warm=already_warm,
+                        warm_indices=warm_indices,
                     )
                 metadata.update(result)
                 if planned is not None:

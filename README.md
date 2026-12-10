@@ -431,6 +431,25 @@ KVAF 新建 v3 Plan，逐请求的 kvaf 字段记录三类字节数和卸载标�
 
 
 
+#### 用 A 的变长 Plan 测 B 的共享前缀（PD 混部）
+
+A 和 B 的非空 JSONL 行须一一对应。每条入选请求在 A、B 中的实际 token 数须一致，且同一 Rank 的所有 B 请求都须是该 Rank 最长 B 请求的 token 前缀。B 可以有自己的 sample_id。报告沿用 A 的 sample_id 方便逐请求对照。
+
+沿用 A 的 YAML、预算和拓扑。旧 v2/v3 Plan 首次转换需要 YAML 的 `data.path` 指向原始 A，客户端据此核对输入并恢复数据集行号。新版 Plan 已保存行号。首次测试：
+
+```bash
+dsa-bench run --config bench-kvaf-varlen.yaml --replay-plan plans/kvaf-1024.jsonl \
+  --replay-dataset token_datasets/B_shared_prefix.native.jsonl --verbose
+```
+
+客户端逐行换成 B 的输入，保留 Rank、顺序及目标输出长度。每个有请求的 Rank 仅发送本 Rank 最长的 B 输入做一次单输出 token 的预热，同一轮同一 Rank 的正式请求与预热共享 cache_salt。所有预热完成后并发回放 B。此功能只需更新 benchmark 客户端。
+
+结果目录的 `plan.jsonl` 是完整 B Plan。再次测试时将它传给 `--replay-plan` 即可，无需 A 或 B 数据集文件。检查同目录的 `summary.json`：
+
+- `plan.source_plan_hash` 对应 A 的哈希，`plan.plan_hash` 对应 B 的哈希。
+- `warmup_stats` 给出预热请求数、输入 token 总数和耗时（秒）。请求数应等于有正式请求的 Rank 数。
+- `apc.verified` 应为 true，`ranks[].uncached_max` 应在 YAML 的 `apc.max_uncached` 内。性能数据对应 B 的共享前缀负载。
+
 <a id="lb"></a>
 ## 7. 部署和测试：PD 分离 Load Balance
 
