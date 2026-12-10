@@ -431,6 +431,41 @@ KVAF 新建 v3 Plan，逐请求的 kvaf 字段记录三类字节数和卸载标�
 
 
 
+#### KVAF 混部逐池准入（GLM，TP1/PP1，128-token 页）
+
+先从本次服务启动的两个节点各取一份包含完整 `KVAF cache layout` 的 worker 日志，在 benchmark 容器汇总。按实际启动参数填写 resident 阈值和 speculative token 数。这两项没有包含在容量表中。使用同一次部署的日志，服务重新启动后重新导入。导入器按文件、worker PID 和全局 Rank 归组，拒绝缺失或重复 Rank。日志本身没有跨机启动标识，需自行确认批次。
+
+```bash
+python -m dsa_bench.kvaf_pools --logs node0/output node1/output \
+  --dp 16 --resident-threshold 65536 --lookahead-tokens 3 --out layouts/dp16.json
+```
+
+沿用变长 YAML，将整个 `test.kvaf_budget` 替换如下，并把 `test.max_model_len` 设置为服务支持值（本例 524288）。文件路径相对 YAML。每个 Rank 的实际容量、offload 页数及 max_num_seqs 来自日志。
+
+```yaml
+test:
+  kvaf_budget:
+    pool_file: layouts/dp16.json
+    fill_policy: skip_no_fit
+  output_range: {min: 1024, max: 1024}
+  max_model_len: 524288
+  timeout: 3600
+  repeat: 1
+```
+
+对每条请求计算 L＝输入＋该阶段输出上限，H＝向上取整((L＋speculative tokens)/128)。Index/MTP 预留 H 块，DDR 保守预留 H＋2 页，Target HBM 在 L 不超过 resident 阈值时预留 H 页，否则取该 Rank 的 offload 页数。每条占一个并发槽。warmup 按输出 1 独立合计，正式轮按目标输出合计；B 共享前缀回放只核对各 Rank 最长的一条 warmup。所有池都容纳得下的 Rank 才进入原有路由选择。skip_no_fit 跳过两轮无法容纳的请求继续按原随机顺序选样；first_no_fit 在第一次无法容纳时停止。
+
+```bash
+mkdir -p plans
+dsa-bench plan --config bench-kvaf-varlen.yaml --dataset-seed 1024 --out plans/pools-A.jsonl
+dsa-bench run --config bench-kvaf-varlen.yaml --replay-plan plans/pools-A.jsonl --verbose
+# 同一组合测共享前缀 B
+dsa-bench run --config bench-kvaf-varlen.yaml --replay-plan plans/pools-A.jsonl \
+  --replay-dataset token_datasets/B_shared_prefix.native.jsonl --verbose
+```
+
+直接 run 也会在线生成 v4 Plan。已有 v2/v3 Plan 可以在新 YAML 下回放；客户端先按当前布局重算，超限会报告 Rank、阶段、池及需求/容量。要重新选择请求组合，使用 plan 或直接 run。查看 summary.json 的 pool_summary：每 Rank 的 capacity、warmup 和 decode 分别给出容量和两阶段计划预留。请求数是计划并发，逐池校验通过后仍需检查 APC 命中、抢占和共同输出窗口。
+
 #### 用 A 的变长 Plan 测 B 的共享前缀（PD 混部）
 
 A 和 B 的非空 JSONL 行须一一对应。每条入选请求在 A、B 中的实际 token 数须一致，且同一 Rank 的所有 B 请求都须是该 Rank 最长 B 请求的 token 前缀。B 可以有自己的 sample_id。报告沿用 A 的 sample_id 方便逐请求对照。

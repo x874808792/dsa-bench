@@ -30,7 +30,9 @@ def render(r, verbose=False):
     if r.get("plan"):
         header = r["plan"]
         lines[1] = f"Input=原长 Output={header['output_range']} | " + (
-            "KVAF HBM 预算"
+            "KVAF 逐池预算"
+            if "pool_summary" in r
+            else "KVAF HBM 预算"
             if "kvaf_summary" in r
             else f"每 Rank token 预算={header['rank_token_budget']}"
             if "rank_token_budget" in header
@@ -39,6 +41,22 @@ def render(r, verbose=False):
         lines.append(
             f"dataset_seed={header['dataset_seed']} plan_hash={header['plan_hash']}"
         )
+        if pools := r.get("pool_summary"):
+            lines.append(
+                "Rank 阶段  Target HBM页  Index/MTP块  Target DDR页  请求数（预留/容量）"
+            )
+            for rank in pools:
+                for phase in ("warmup", "decode"):
+                    values = "  ".join(
+                        f"{rank[phase][k]}/{rank['capacity'][k]}"
+                        for k in (
+                            "target_hbm",
+                            "index_mtp_hbm",
+                            "target_ddr",
+                            "requests",
+                        )
+                    )
+                    lines.append(f"{rank['rank']:4} {phase:6}  {values}")
         if hbm := r.get("kvaf_summary"):
             total = hbm["total"]
             lines.append(

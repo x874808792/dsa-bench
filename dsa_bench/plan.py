@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 
 from .data import tokenizer
-from . import budget_cost as bc
+from . import kvaf_pools, budget_cost as bc
 
 
 def canonical(obj):
@@ -88,7 +88,9 @@ def signature(c):
     role = c["topology"]["mixed"]
     cfg = c["test"].get("kvaf_budget")
     mode = (
-        dict(version=3, budget_mode="kvaf_hbm", kvaf_budget=cfg)
+        dict(version=4, budget_mode="kvaf_pools", kvaf_budget=cfg)
+        if cfg and "layout" in cfg
+        else dict(version=3, budget_mode="kvaf_hbm", kvaf_budget=cfg)
         if cfg
         else dict(version=2, rank_token_budget=c["test"]["rank_token_budget"])
     )
@@ -118,7 +120,7 @@ def replay(c, path):
     if plan_hash(header, rows) != expected:
         raise ValueError("replay plan hash mismatch")
     sig = signature(c)
-    if header.get("version") not in (2, 3) or any(
+    if header.get("version") not in (2, 3, 4) or any(
         header.get(k) != sig[k] for k in ("model", "dp", "tp", "pp", "output_range")
     ):
         raise ValueError("replay needs matching topology, model and output range")
@@ -131,6 +133,13 @@ def replay(c, path):
             or (not target and limit != sig["rank_token_budget"])
         ):
             raise ValueError("replay needs matching version-2 budget")
+    elif header["version"] == 4:
+        if (
+            not target
+            or "layout" not in target
+            or header.get("budget_mode") != "kvaf_pools"
+        ):
+            raise ValueError("v4 plan requires KVAF pool_file")
     elif not target or header.get("budget_mode") != "kvaf_hbm":
         raise ValueError("v3 plan requires kvaf_budget")
     if not rows:
@@ -173,7 +182,15 @@ def replay(c, path):
         source = bc.normalize(header.get("kvaf_budget"), header["dp"])
         if bc.summarize(source, rows, verify=True) != header.get("kvaf_summary"):
             raise ValueError("plan KVAF totals mismatch")
-    if target:
+    longest = header.get("warmup_policy") == "rank-longest-prefix"
+    if header["version"] == 4:
+        source = header["kvaf_budget"]
+        kvaf_pools.validate(source["layout"], header["dp"])
+        if kvaf_pools.summarize(source, rows, longest) != header.get("pool_summary"):
+            raise ValueError("plan KVAF pool totals mismatch")
+    if target and "layout" in target:
+        kvaf_pools.summarize(target, rows, longest or bool(c.get("_replay_dataset")))
+    elif target:
         bc.summarize(target, rows)
     return dict(**header, plan_hash=expected), rows
 
@@ -285,6 +302,10 @@ def substitute_dataset(c, header, rows, path):
         replay_dataset=Path(path).name,
         warmup_policy="rank-longest-prefix",
     )
+    if derived["version"] == 4:
+        derived["pool_summary"] = kvaf_pools.summarize(
+            derived["kvaf_budget"], rows, longest=True
+        )
     derived["plan_hash"] = plan_hash(derived, rows)
     return derived, rows
 

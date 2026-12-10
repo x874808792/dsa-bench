@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import httpx
 from .config import endpoints
-from . import plan, budget_cost as bc
+from . import kvaf_pools, plan, budget_cost as bc
 from .data import prepare
 from .client import request
 from .metrics import (
@@ -343,7 +343,9 @@ async def sweep(c, emit, completed):
             }
             kvaf = c["test"].get("kvaf_budget")
             load_label = (
-                f"KVAF HBM 预算 GiB={[round(n / bc.GIB, 3) for n in bc.capacities(kvaf)]}"
+                "KVAF 逐池预算"
+                if kvaf and "layout" in kvaf
+                else f"KVAF HBM 预算 GiB={[round(n / bc.GIB, 3) for n in bc.capacities(kvaf)]}"
                 if kvaf
                 else f"每 Rank token 预算={c['test']['rank_token_budget']}"
                 if variable
@@ -379,7 +381,11 @@ async def sweep(c, emit, completed):
                     else:
                         header, planned = await discover(c, eid, api_headers(c), emit)
                         already_warm = True
-                    if kvaf:
+                    if kvaf and "layout" in kvaf:
+                        metadata["pool_summary"] = kvaf_pools.summarize(
+                            kvaf, planned, warm_indices is not None
+                        )
+                    elif kvaf:
                         metadata["kvaf_summary"] = bc.summarize(kvaf, planned)
                     count = len(planned)
                     plan.write(directory / "plan.jsonl", header, planned)

@@ -4,7 +4,7 @@ import asyncio
 import json
 import httpx
 
-from . import plan, budget_cost as bc
+from . import kvaf_pools, plan, budget_cost as bc
 from .client import request
 from .config import endpoints
 
@@ -13,7 +13,14 @@ async def discover(c, case_id, headers, emit):
     role = c["topology"]["mixed"]
     dp = role["dp"]
     cfg = c["test"].get("kvaf_budget")
-    budgets = bc.capacities(cfg) if cfg else [c["test"]["rank_token_budget"]] * dp
+    ledger = kvaf_pools.Ledger(cfg) if cfg and "layout" in cfg else None
+    budgets = (
+        []
+        if ledger
+        else bc.capacities(cfg)
+        if cfg
+        else [c["test"]["rank_token_budget"]] * dp
+    )
     tokens = [0] * dp
     skipped = 0
     scanned = bc.histogram()
@@ -33,10 +40,18 @@ async def discover(c, case_id, headers, emit):
                 for row in plan.candidates(c, scanned if cfg else None):
                     length = len(row["prompt_token_ids"]) + row["output_tokens"]
                     cost = length
-                    if cfg:
+                    if cfg and not ledger:
                         row["kvaf"] = bc.estimate(row, cfg)
                         cost = row["kvaf"]["total_hbm_bytes"]
-                    eligible = [r for r in range(dp) if used[r] + cost <= budgets[r]]
+                    if ledger:
+                        reasons = [ledger.check(row, rank) for rank in range(dp)]
+                        eligible = [
+                            i for i, reason in enumerate(reasons) if reason is None
+                        ]
+                    else:
+                        eligible = [
+                            r for r in range(dp) if used[r] + cost <= budgets[r]
+                        ]
                     if not eligible:
                         if cfg and cfg["fill_policy"] == "skip_no_fit":
                             skipped += 1
@@ -47,7 +62,13 @@ async def discover(c, case_id, headers, emit):
                             reason="next_request_does_not_fit",
                             sample_id=row["sample_id"],
                             reserved_tokens=length,
-                            **({"required_bytes": cost} if cfg else {}),
+                            **(
+                                {"pool_rejections": reasons}
+                                if ledger
+                                else {"required_bytes": cost}
+                                if cfg
+                                else {}
+                            ),
                         )
                         break
                     i = len(rows)
@@ -92,6 +113,14 @@ async def discover(c, case_id, headers, emit):
                     rows.append(row)
                     counts[rank] += 1
                     tokens[rank] += length
+                    if ledger:
+                        error = ledger.check(row, rank, reserve=True)
+                        if error:
+                            raise ValueError(error)
+                        emit(
+                            f"[WARMUP] {row['sample_id']} → R{rank} {ledger.used[rank]['decode']}"
+                        )
+                        continue
                     used[rank] += cost
                     unit = "HBM bytes" if cfg else "tokens"
                     emit(
@@ -117,7 +146,11 @@ async def discover(c, case_id, headers, emit):
     )
     if cfg:
         header.update(
-            kvaf_summary=bc.summarize(cfg, rows),
+            **(
+                {"pool_summary": ledger.summary()}
+                if ledger
+                else {"kvaf_summary": bc.summarize(cfg, rows)}
+            ),
             skipped_no_fit=skipped,
             scanned_lengths=scanned,
         )

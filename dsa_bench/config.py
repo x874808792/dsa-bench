@@ -340,7 +340,30 @@ def load(path="bench.yaml", overrides=None):
         role = c["topology"]["mixed"]
         if role["tp"] != 1 or role["pp"] != 1:
             raise ValueError("GLM KVAF estimator requires TP1 PP1")
-        c["test"]["kvaf_budget"] = normalize(c["test"]["kvaf_budget"], role["dp"])
+        raw_budget = c["test"]["kvaf_budget"]
+        if isinstance(raw_budget, dict) and "pool_file" in raw_budget:
+            import json
+            from .kvaf_pools import validate
+
+            policy = raw_budget.get("fill_policy", "skip_no_fit")
+            if raw_budget.keys() - {"pool_file", "fill_policy"} or policy not in (
+                "skip_no_fit",
+                "first_no_fit",
+            ):
+                raise ValueError(
+                    "pool_file accepts only fill_policy: skip_no_fit or first_no_fit"
+                )
+            layout = validate(
+                json.loads((path.parent / raw_budget["pool_file"]).read_text()),
+                role["dp"],
+            )
+            if c["test"]["max_model_len"] > layout["max_model_len"]:
+                raise ValueError(
+                    "test.max_model_len exceeds KVAF service max_model_len"
+                )
+            c["test"]["kvaf_budget"] = dict(layout=layout, fill_policy=policy)
+        else:
+            c["test"]["kvaf_budget"] = normalize(raw_budget, role["dp"])
     return c
 
 
